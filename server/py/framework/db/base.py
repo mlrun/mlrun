@@ -100,12 +100,17 @@ class DBInterface(ABC):
         last_update_time_from: datetime.datetime | None = None,
         states: list[str] | None = None,
         specific_uids: list[str] | None = None,
+        last_update_time_to: datetime.datetime | None = None,
     ):
         pass
 
     @abstractmethod
     def update_runs_requested_logs(
-        self, session, uids: list[str], requested_logs: bool = True
+        self,
+        session,
+        uids: list[str],
+        requested_logs: bool = True,
+        update_last_update_time: bool = True,
     ):
         pass
 

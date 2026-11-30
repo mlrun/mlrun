@@ -410,6 +410,43 @@ class TestRuns(TestDatabaseBase):
         assert runs_after[0].requested_logs is True
         assert runs_after[0].updated > run_updated_time
 
+    def test_update_runs_requested_logs_without_updating_last_update_time(self):
+        project, name, uid, iteration, run = self._create_new_run()
+        run_updated_time = self._db.list_runs(
+            self._db_session, project=project, uid=uid, return_as_run_structs=False
+        )[0].updated
+
+        self._db.update_runs_requested_logs(
+            self._db_session, [uid], True, update_last_update_time=False
+        )
+
+        run_after = self._db.list_runs(
+            self._db_session, project=project, uid=uid, return_as_run_structs=False
+        )[0]
+        assert run_after.requested_logs is True
+        assert run_after.updated == run_updated_time
+
+    def test_list_distinct_runs_uids_last_update_time_to(self):
+        _, _, old_uid, _, _ = self._create_new_run(name="old", uid="old-uid")
+        _, _, recent_uid, _, _ = self._create_new_run(name="recent", uid="recent-uid")
+        now = datetime.now(UTC)
+        self._db.update_db_object(
+            self._db_session,
+            framework.db.sqldb.models.Run,
+            filters={"uid": old_uid},
+            updated=now - timedelta(hours=5),
+        )
+
+        uids = self._db.list_distinct_runs_uids(
+            self._db_session, last_update_time_to=now - timedelta(hours=4)
+        )
+        assert uids == [old_uid]
+
+        uids = self._db.list_distinct_runs_uids(
+            self._db_session, last_update_time_to=now + timedelta(hours=1)
+        )
+        assert sorted(uids) == sorted([old_uid, recent_uid])
+
     def test_update_run_success(self):
         project, name, uid, iteration, run = self._create_new_run()
 

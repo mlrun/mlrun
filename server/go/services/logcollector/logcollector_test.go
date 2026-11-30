@@ -91,7 +91,8 @@ func (suite *LogCollectorTestSuite) SetupSuite() {
 		bufferSizeBytes,
 		common.LogTimeUpdateBytesInterval,
 		advancedLogLevel,
-		listRunsChunkSize)
+		listRunsChunkSize,
+		0 /* maxConsecutivePodNotFound */)
 	suite.Require().NoError(err, "Failed to create log collector server")
 
 	suite.logger.InfoWith("Setup complete")
@@ -870,6 +871,69 @@ func (suite *LogCollectorTestSuite) TestListRunsInProgress() {
 	expectedRunUIDs = projectToRuns[projectName]
 	runsInProgress = listRunsInProgress(&protologcollector.ListRunsRequest{Project: projectName})
 	verifyRuns(expectedRunUIDs, runsInProgress)
+}
+
+func (suite *LogCollectorTestSuite) TestStartLogNoPodsFound() {
+	request := &protologcollector.StartLogRequest{
+		RunUID:      "no-pods-run-id",
+		ProjectName: "some-project",
+		Selector:    "app=no-such-app",
+	}
+	suite.logCollectorServer.startLogsFindingPodsTimeout = 50 * time.Millisecond
+	suite.logCollectorServer.startLogsFindingPodsInterval = 20 * time.Millisecond
+
+	_, err := suite.logCollectorServer.StartLog(suite.ctx, request)
+	suite.Require().Error(err)
+	suite.Require().True(errors.Is(err, errNoPodsFound), "Expected a no pods found error")
+}
+
+func (suite *LogCollectorTestSuite) TestRecordPodNotFound() {
+	runsInProgress := func(project string) []string {
+		nopStream := &nop.ListRunsResponseStreamNop{}
+		err := suite.logCollectorServer.ListRunsInProgress(&protologcollector.ListRunsRequest{Project: project}, nopStream)
+		suite.Require().NoError(err, "Failed to list runs in progress")
+		return nopStream.RunUIDs
+	}
+
+	projectName := "pod-not-found-project"
+	runUID := "pod-not-found-run"
+	selector := "run=pod-not-found-run"
+	defer func() {
+		_ = suite.logCollectorServer.stateManifest.RemoveProject(projectName)
+		_ = suite.logCollectorServer.currentState.RemoveProject(projectName)
+	}()
+	addLogItem := func() {
+		suite.Require().NoError(suite.logCollectorServer.stateManifest.AddLogItem(suite.ctx, runUID, selector, projectName))
+		suite.Require().NoError(suite.logCollectorServer.currentState.AddLogItem(suite.ctx, runUID, selector, projectName))
+	}
+
+	suite.logCollectorServer.maxConsecutivePodNotFound = 3
+	defer func() { suite.logCollectorServer.maxConsecutivePodNotFound = 0 }()
+	addLogItem()
+
+	// a reset in between breaks the consecutive count
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.logCollectorServer.resetPodNotFoundCount(runUID, projectName)
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.Require().Equal([]string{runUID}, runsInProgress(projectName))
+
+	// the third consecutive attempt removes the item
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.Require().Empty(runsInProgress(projectName))
+
+	// the count starts over for a new item
+	addLogItem()
+	suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	suite.Require().Equal([]string{runUID}, runsInProgress(projectName))
+
+	// zero disables dropping
+	suite.logCollectorServer.maxConsecutivePodNotFound = 0
+	for i := 0; i < 10; i++ {
+		suite.logCollectorServer.recordPodNotFound(suite.ctx, runUID, projectName)
+	}
+	suite.Require().Equal([]string{runUID}, runsInProgress(projectName))
 }
 
 // createLogItems creates `logItemsNum` log items for `projectNum` projects, and adds them to the server's states

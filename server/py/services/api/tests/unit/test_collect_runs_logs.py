@@ -23,8 +23,10 @@ import pytest
 import sqlalchemy.orm.session
 
 import mlrun.common.runtimes.constants
+import mlrun.common.schemas
 import mlrun.config
 
+import framework.db.sqldb.models
 import framework.utils.clients.log_collector
 import framework.utils.singletons.db
 import services.api.crud
@@ -610,6 +612,141 @@ class TestCollectRunSLogs:
             )
             == {}
         )
+
+    @pytest.mark.asyncio
+    async def test_release_finished_runs_logs(
+        self,
+        db: sqlalchemy.orm.session.Session,
+        client: fastapi.testclient.TestClient,
+    ):
+        project_name = "some-project"
+        services.api.crud.Projects().create_project(
+            db,
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(name=project_name),
+                spec=mlrun.common.schemas.ProjectSpec(),
+            ),
+        )
+        states = mlrun.common.runtimes.constants.RunStates
+        old = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=5)
+        # uid -> (state, last update time)
+        runs = {
+            "old-completed": (states.completed, old),
+            "old-unknown": (states.unknown, old),
+            "old-retried": (states.error, old),
+            "recent-completed": (states.completed, None),
+            "old-running": (states.running, old),
+        }
+        for uid, (state, updated) in runs.items():
+            _create_new_run(
+                db, project_name, uid=uid, name=uid, kind="job", state=state
+            )
+            if updated:
+                framework.utils.singletons.db.get_db().update_db_object(
+                    db,
+                    framework.db.sqldb.models.Run,
+                    filters={"uid": uid},
+                    updated=updated,
+                )
+        updated_before = {
+            run.uid: run.updated
+            for run in framework.utils.singletons.db.get_db().list_runs(
+                db, project=project_name, return_as_run_structs=False
+            )
+        }
+
+        log_collector = framework.utils.clients.log_collector.LogCollectorClient()
+        log_collector._call = unittest.mock.AsyncMock(
+            return_value=BaseLogCollectorResponse(True, "")
+        )
+        log_collector._call_stream = unittest.mock.MagicMock(
+            return_value=ListRunsResponse(
+                run_uids=[
+                    "old-completed",
+                    "old-unknown",
+                    "old-retried-attempt-2",
+                    "recent-completed",
+                    "old-running",
+                    "deleted-run",
+                ]
+            )
+        )
+
+        await daemon.service._release_finished_runs_logs()
+
+        assert log_collector._call_stream.call_args[0][0] == "ListRunsInProgress"
+        assert log_collector._call_stream.call_args[0][1].project == project_name
+        assert log_collector._call.call_count == 1
+        assert log_collector._call.call_args[0][0] == "StopLogs"
+        stop_log_request = log_collector._call.call_args[0][1]
+        assert stop_log_request.project == project_name
+        # retried run is stopped by the uid the log collector holds, run missing from the DB is stopped as well
+        assert sorted(stop_log_request.runUIDs) == [
+            "deleted-run",
+            "old-completed",
+            "old-retried-attempt-2",
+            "old-unknown",
+        ]
+
+        runs_after = framework.utils.singletons.db.get_db().list_runs(
+            db, project=project_name, return_as_run_structs=False
+        )
+        requested_logs = {run.uid: run.requested_logs for run in runs_after}
+        assert requested_logs == {
+            "old-completed": True,
+            "old-unknown": True,
+            "old-retried": True,
+            "recent-completed": False,
+            "old-running": False,
+        }
+        # last update time is kept
+        assert {run.uid: run.updated for run in runs_after} == updated_before
+
+    @pytest.mark.asyncio
+    async def test_release_finished_runs_logs_stop_failure(
+        self,
+        db: sqlalchemy.orm.session.Session,
+        client: fastapi.testclient.TestClient,
+    ):
+        project_name = "some-project"
+        services.api.crud.Projects().create_project(
+            db,
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(name=project_name),
+                spec=mlrun.common.schemas.ProjectSpec(),
+            ),
+        )
+        _create_new_run(
+            db,
+            project_name,
+            uid="old-completed",
+            name="old-completed",
+            kind="job",
+            state=mlrun.common.runtimes.constants.RunStates.completed,
+        )
+        framework.utils.singletons.db.get_db().update_db_object(
+            db,
+            framework.db.sqldb.models.Run,
+            filters={"uid": "old-completed"},
+            updated=datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=5),
+        )
+
+        log_collector = framework.utils.clients.log_collector.LogCollectorClient()
+        log_collector._call = unittest.mock.AsyncMock(
+            side_effect=RuntimeError("stop logs failed")
+        )
+        log_collector._call_stream = unittest.mock.MagicMock(
+            return_value=ListRunsResponse(run_uids=["old-completed"])
+        )
+
+        await daemon.service._release_finished_runs_logs()
+
+        assert log_collector._call.call_count == 1
+        runs = framework.utils.singletons.db.get_db().list_runs(
+            db, project=project_name, return_as_run_structs=False
+        )
+        # not updated after a failed stop
+        assert runs[0].requested_logs is False
 
     @pytest.mark.asyncio
     async def test_verify_stop_logs_on_startup(

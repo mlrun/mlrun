@@ -439,6 +439,7 @@ class SQLDB(DBInterface):
         last_update_time_from: datetime | None = None,
         states: list[str] | None = None,
         specific_uids: list[str] | None = None,
+        last_update_time_to: datetime | None = None,
     ) -> typing.Union[list[str], RunList]:
         """
         List all runs uids in the DB
@@ -449,6 +450,8 @@ class SQLDB(DBInterface):
                           If False, will return the full run objects as RunList
         :param last_update_time_from: If not `None`, will return only runs updated after this time
         :param states: If not `None`, will return only runs with the given states
+        :param specific_uids: If not `None`, will return only runs with the given uids
+        :param last_update_time_to: If not `None`, will return only runs updated before this time
         :return: List of runs uids or RunList
         """
         if only_uids:
@@ -466,6 +469,11 @@ class SQLDB(DBInterface):
         if last_update_time_from is not None:
             query = query.filter(
                 Run.updated >= self._ensure_datetime_obj(last_update_time_from)
+            )
+
+        if last_update_time_to is not None:
+            query = query.filter(
+                Run.updated <= self._ensure_datetime_obj(last_update_time_to)
             )
 
         if requested_logs_modes is not None:
@@ -497,15 +505,19 @@ class SQLDB(DBInterface):
         return [uid for (uid,) in query.all()]
 
     def update_runs_requested_logs(
-        self, session, uids: list[str], requested_logs: bool = True
+        self,
+        session,
+        uids: list[str],
+        requested_logs: bool = True,
+        update_last_update_time: bool = True,
     ):
+        values = {Run.requested_logs: requested_logs}
+        if update_last_update_time:
+            values[Run.updated] = datetime.now(UTC)
         # note that you should commit right after the synchronize_session=False
         # https://stackoverflow.com/questions/70350298/what-does-synchronize-session-false-do-exactly-in-update-functions-for-sqlalch
         self._query(session, Run).filter(Run.uid.in_(uids)).update(
-            {
-                Run.requested_logs: requested_logs,
-                Run.updated: datetime.now(UTC),
-            },
+            values,
             synchronize_session=False,
         )
         session.commit()

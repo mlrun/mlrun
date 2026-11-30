@@ -66,6 +66,26 @@ class ProjectMonitoringSpec(pydantic.v1.BaseModel):
         extra = pydantic.v1.Extra.allow
 
 
+class TrustedIssuer(pydantic.v1.BaseModel):
+    name: str
+    issuer_url: str
+    jwks_url: str | None = None
+    audiences: list[str] | None = None
+    identity_claim: str | None = None
+    jwks_cache_ttl: str | None = None
+
+
+class TrustedIssuerOut(pydantic.v1.BaseModel):
+    """List item: only ``name`` is set for a caller without trusted-issuers permission."""
+
+    name: str
+    issuer_url: str | None = None
+    jwks_url: str | None = None
+    audiences: list[str] | None = None
+    identity_claim: str | None = None
+    jwks_cache_ttl: str | None = None
+
+
 class ProjectSpec(pydantic.v1.BaseModel):
     description: str | None = None
     owner: str | None = None
@@ -87,6 +107,7 @@ class ProjectSpec(pydantic.v1.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.v1.Field(
         default_factory=ProjectMonitoringSpec
     )
+    trusted_issuers: list[TrustedIssuer] | None = None
 
     class Config:
         extra = pydantic.v1.Extra.allow
@@ -113,6 +134,7 @@ class ProjectSpecOut(pydantic.v1.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.v1.Field(
         default_factory=ProjectMonitoringSpec
     )
+    trusted_issuers: list[TrustedIssuer] | None = None
 
     class Config:
         extra = pydantic.v1.Extra.allow

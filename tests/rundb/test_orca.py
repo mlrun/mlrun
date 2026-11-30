@@ -42,7 +42,7 @@ def _mlrun_project(name: str, owner: str | None = None) -> mlrun.projects.MlrunP
 
 @pytest.fixture
 def orca_client() -> mlrun.db.orca.OrcaProjectsClient:
-    mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+    mlrun.mlconf.orca_api_url = ORCA_API_URL
     db = mlrun.db.httpdb.HTTPRunDB("https://fake-mlrun-url")
     client = mlrun.db.orca.OrcaProjectsClient(db)
     # keep polling fast in tests
@@ -424,6 +424,137 @@ class TestOrcaProjectsClient:
         ]
         assert len(poll_requests) == 1
 
+    def test_patch_project_failed_fan_out_returns_stored_project(
+        self, requests_mock, orca_client
+    ):
+        # ORIS-4791: Orca stores an update before fanning it out, so a follower being down must
+        # not turn a stored patch into an error - and must not make the caller re-send it.
+        prev_op_id = str(uuid.uuid4())
+        op_id = str(uuid.uuid4())
+        stored = _project_wire_body("p9", op_id, "online")
+        stored["spec"]["description"] = "new desc"
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p9",
+            [
+                {"json": _project_wire_body("p9", prev_op_id, "online")},
+                {"json": stored},
+            ],
+        )
+        requests_mock.patch(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p9",
+            json=stored,
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={
+                "items": [
+                    {"status": {"state": "failed", "lastError": "connection refused"}}
+                ]
+            },
+        )
+        orca_client._orchestrator._logger = unittest.mock.Mock()
+
+        result = orca_client.patch_project("p9", {"spec": {"description": "new desc"}})
+
+        assert result.spec.description == "new desc"
+        assert str(result.status.op_id) == op_id
+        history = requests_mock.request_history
+        assert len([r for r in history if r.method == "PATCH"]) == 1
+        assert len([r for r in history if "trackable-actions" in r.url]) == 1
+        orca_client._orchestrator._logger.warning.assert_called_once()
+        assert (
+            orca_client._orchestrator._logger.warning.call_args.kwargs["op_id"] == op_id
+        )
+
+    @pytest.mark.parametrize("state", ["online", "archived"])
+    def test_update_project_failed_fan_out_returns_stored_project(
+        self, requests_mock, orca_client, state
+    ):
+        op_id = str(uuid.uuid4())
+        requests_mock.put(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p10",
+            json=_project_wire_body("p10", op_id, state),
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "failed"}}]},
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p10",
+            json=_project_wire_body("p10", op_id, state),
+        )
+
+        project = mlrun.common.schemas.Project(
+            metadata=mlrun.common.schemas.ProjectMetadata(name="p10"),
+            spec=mlrun.common.schemas.ProjectSpec(owner="jsmith"),
+            status=mlrun.common.schemas.ProjectStatus(op_id=uuid.uuid4()),
+        )
+        result = orca_client.update_project("p10", project)
+
+        assert str(result.status.op_id) == op_id
+
+    def test_update_project_upsert_create_failed_fan_out_raises(
+        self, requests_mock, orca_client
+    ):
+        # a PUT on a missing project is a 2PC create inside Orca - its response carries no
+        # stored state, and a follower being down blocks it
+        op_id = str(uuid.uuid4())
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p11",
+            status_code=404,
+        )
+        requests_mock.put(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p11",
+            json={"status": {"opId": op_id}},
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "failed"}}]},
+        )
+
+        with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
+            orca_client.update_project("p11", _mlrun_project("p11", owner="jsmith"))
+
+    def test_update_project_poll_timeout_still_raises(self, requests_mock, orca_client):
+        # only a terminal "failed" is tolerated for an update - an unknown outcome is not
+        op_id = str(uuid.uuid4())
+        requests_mock.put(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p12",
+            json=_project_wire_body("p12", op_id, "online"),
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "running"}}]},
+        )
+        orca_client._orchestrator._poll_timeout_seconds = 0.1
+
+        project = mlrun.common.schemas.Project(
+            metadata=mlrun.common.schemas.ProjectMetadata(name="p12"),
+            spec=mlrun.common.schemas.ProjectSpec(owner="jsmith"),
+            status=mlrun.common.schemas.ProjectStatus(op_id=uuid.uuid4()),
+        )
+        with pytest.raises(mlrun.errors.MLRunRetryExhaustedError, match="still in"):
+            orca_client.update_project("p12", project)
+
+    def test_create_project_failed_fan_out_raises(self, requests_mock, orca_client):
+        op_id = str(uuid.uuid4())
+        requests_mock.post(
+            f"{ORCA_API_URL}/api/v1/projects/projects",
+            json={"status": {"opId": op_id}},
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "failed"}}]},
+        )
+
+        with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
+            orca_client.create_project(_mlrun_project("p13", owner="jsmith"))
+
     def test_create_project_poll_timeout_is_not_treated_as_failure(
         self, requests_mock, orca_client
     ):
@@ -443,7 +574,7 @@ class TestOrcaProjectsClient:
         assert "still in" in str(exc_info.value)
 
     def test_send_request_uses_configured_timeout(self, requests_mock, orca_client):
-        mlrun.mlconf.httpdb.projects.iguazio_request_timeout = "5 seconds"
+        mlrun.mlconf.httpdb.projects.orca_request_timeout = "5 seconds"
         requests_mock.get(
             f"{ORCA_API_URL}/api/v1/projects/projects/p10",
             json=_project_wire_body("p10", str(uuid.uuid4()), "online"),
@@ -475,7 +606,7 @@ class TestHTTPRunDBOrcaGate:
 
     def test_ce_mode_falls_through_to_api_call(self, db):
         mlrun.mlconf.httpdb.authentication.mode = "none"
-        mlrun.mlconf.iguazio_api_url = ""
+        mlrun.mlconf.orca_api_url = ""
         mlrun.mlconf.httpdb.projects.leader = "mlrun"
         assert db._resolve_projects_client() is None
 
@@ -489,17 +620,17 @@ class TestHTTPRunDBOrcaGate:
 
     def test_resolve_projects_client_without_configured_url_falls_through(self, db):
         mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ""
+        mlrun.mlconf.orca_api_url = ""
         mlrun.mlconf.httpdb.projects.leader = "orca"
         assert db._resolve_projects_client() is None
 
     def test_resolve_projects_client_requires_leader_orca(self, db):
-        # is_iguazio_v4_mode()/iguazio_api_url alone aren't enough - both are also true for a
+        # is_orca_mode()/orca_api_url alone aren't enough - both are also true for a
         # v4-auth deployment that hasn't cut project-sync leadership over to Orca yet (they're
         # already used for e.g. oauth token endpoints regardless of leader). Only the server's
         # own httpdb.projects.leader, synced via connect()'s client-spec, can confirm that.
         mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
         mlrun.mlconf.httpdb.projects.leader = "mlrun"
         assert db._resolve_projects_client() is None
 
@@ -515,7 +646,7 @@ class TestHTTPRunDBOrcaGate:
         self, db, method_name, args, orca_method_name, orca_args
     ):
         mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
         mlrun.mlconf.httpdb.projects.leader = "orca"
         assert db._resolve_projects_client() is not None
 
@@ -545,7 +676,7 @@ class TestHTTPRunDBOrcaGate:
 
     def test_resolve_projects_client_patch_project_coerces_patch_mode(self, db):
         mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
         mlrun.mlconf.httpdb.projects.leader = "orca"
 
         fake_client = unittest.mock.Mock()
@@ -563,7 +694,7 @@ class TestHTTPRunDBOrcaGate:
         # get_project is explicitly out of scope for this ticket (reads stay on the legacy
         # MLRun-API path) - it must not call _resolve_projects_client() at all.
         mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
         mlrun.mlconf.httpdb.projects.leader = "orca"
 
         with unittest.mock.patch.object(db, "api_call") as mock_api_call:

@@ -60,10 +60,10 @@ class OrcaProjectsClient:
             self._send_request,
             mlrun.utils.logger,
             poll_interval_seconds=humanfriendly.parse_timespan(
-                mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_interval
+                mlrun.mlconf.httpdb.projects.orca_project_states_poll_interval
             ),
             poll_timeout_seconds=humanfriendly.parse_timespan(
-                mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_timeout
+                mlrun.mlconf.httpdb.projects.orca_project_states_poll_timeout
             ),
         )
 
@@ -94,7 +94,11 @@ class OrcaProjectsClient:
             return op_id
         return self._to_mlrun_project(
             self._orchestrator.settle(
-                project_like.metadata.name, response, op_id, wait_for_completion=True
+                project_like.metadata.name,
+                response,
+                op_id,
+                wait_for_completion=True,
+                tolerate_failed_fan_out=False,
             )
         )
 
@@ -130,8 +134,17 @@ class OrcaProjectsClient:
         response, op_id = self._orchestrator.update(name, project_like)
         if not wait_for_completion:
             return op_id
+        # Orca may turn a PUT into a create, which must stay strict
         return self._to_mlrun_project(
-            self._orchestrator.settle(name, response, op_id, wait_for_completion=True)
+            self._orchestrator.settle(
+                name,
+                response,
+                op_id,
+                wait_for_completion=True,
+                tolerate_failed_fan_out=orca_projects.is_update_of_existing_project(
+                    response.json()
+                ),
+            )
         )
 
     @typing.overload
@@ -188,8 +201,15 @@ class OrcaProjectsClient:
         response, op_id = self._orchestrator.patch(name, project_like, patch_mode)
         if not wait_for_completion:
             return op_id
+        # Orca's PATCH 404s on a missing project, so this is always an update
         return self._to_mlrun_project(
-            self._orchestrator.settle(name, response, op_id, wait_for_completion=True)
+            self._orchestrator.settle(
+                name,
+                response,
+                op_id,
+                wait_for_completion=True,
+                tolerate_failed_fan_out=True,
+            )
         )
 
     @typing.overload
@@ -242,16 +262,16 @@ class OrcaProjectsClient:
     def _send_request(
         self, method: str, path: str, error_message: str, **kwargs
     ) -> requests.Response:
-        url = f"{mlrun.mlconf.iguazio_api_url}/api/{path}"
+        url = f"{mlrun.mlconf.orca_api_url}/api/{path}"
         kwargs.update(self._run_db._auth_request_kwargs(kwargs.pop("headers", None)))
         try:
             response = self._session.request(
                 method,
                 url,
                 timeout=humanfriendly.parse_timespan(
-                    mlrun.mlconf.httpdb.projects.iguazio_request_timeout
+                    mlrun.mlconf.httpdb.projects.orca_request_timeout
                 ),
-                verify=mlrun.mlconf.iguazio_api_ssl_verify,
+                verify=mlrun.mlconf.orca_api_ssl_verify,
                 **kwargs,
             )
         except requests.RequestException as exc:

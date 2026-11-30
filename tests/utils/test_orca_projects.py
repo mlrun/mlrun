@@ -162,6 +162,14 @@ def test_to_mlproject_round_trip():
     assert project.status.op_id == op_id
 
 
+def test_to_mlproject_missing_state_is_creating():
+    # creating is the proto default, so Orca omits it from the JSON
+    body = {"metadata": {"name": "p1"}, "status": {"opId": str(uuid.uuid4())}}
+    project = orca_projects.to_mlproject(body)
+    assert project.status.state == mlrun.common.schemas.ProjectState.creating
+    assert project.spec.desired_state == mlrun.common.schemas.ProjectDesiredState.online
+
+
 @pytest.mark.parametrize(
     "state, expected_desired_state",
     [
@@ -206,6 +214,39 @@ def test_verify_action_execution_terminal_failed_raises_fatal():
         orca_projects.verify_action_execution_terminal(
             {"items": [{"status": {"state": "failed"}}]}, "p1", "op-id"
         )
+
+
+def test_verify_action_execution_terminal_failed_includes_last_error():
+    body = {
+        "items": [
+            {
+                "status": {
+                    "state": "failed",
+                    "lastError": "dial tcp nuclio-dashboard: connection refused",
+                }
+            }
+        ]
+    }
+    with pytest.raises(
+        orca_projects.OrcaActionFailedError,
+        match="failed: dial tcp.*connection refused",
+    ):
+        orca_projects.verify_action_execution_terminal(body, "p1", "op-id")
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        ({"opId": "op-id", "state": "online"}, True),
+        ({"opId": "op-id", "state": "archived"}, True),
+        # a create (or an upsert Orca turned into one) omits the proto-default "creating" state
+        ({"opId": "op-id"}, False),
+        ({"opId": "op-id", "state": "creating"}, False),
+        ({"opId": "op-id", "state": "deleting"}, False),
+    ],
+)
+def test_is_update_of_existing_project(status, expected):
+    assert orca_projects.is_update_of_existing_project({"status": status}) is expected
 
 
 @pytest.mark.parametrize(

@@ -32,7 +32,7 @@ import mlrun.utils
 import framework.db.sqldb.models
 import framework.utils.background_tasks
 import framework.utils.clients.chief
-import framework.utils.clients.iguazio.v4
+import framework.utils.clients.orca.v1
 import framework.utils.periodic
 import framework.utils.projects.follower
 import framework.utils.projects.remotes.leader
@@ -252,6 +252,51 @@ def test_nop_leader_does_not_mutate_caller_auth_info(
     nop_leader.get_project_owner(None, project.metadata.name, auth_info=auth_info)
 
     assert auth_info.projects_role is None
+
+
+@pytest.mark.parametrize("is_running_in_background", [True, False])
+def test_store_project_orca_leader_delegates_to_leader_store(
+    db: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    is_running_in_background: bool,
+):
+    # MLRun's own prepare-create already wrote the project locally while Orca still holds it
+    # creating - the local row must not turn the store into an update
+    project = _generate_project(state=mlrun.common.schemas.ProjectState.creating)
+    services.api.crud.Projects().create_project(db, project)
+    leader_client = _mock_orca_leader(projects_follower)
+    leader_client.store_project.return_value = is_running_in_background
+
+    stored_project, running_in_background = projects_follower.store_project(
+        db, project.metadata.name, project
+    )
+
+    assert running_in_background is is_running_in_background
+    if is_running_in_background:
+        assert stored_project is None
+    else:
+        _assert_projects_equal(project, stored_project)
+    leader_client.store_project.assert_called_once()
+    leader_client.update_project.assert_not_called()
+    leader_client.create_project.assert_not_called()
+
+
+def test_patch_project_orca_leader_only_updates(
+    db: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    project = _generate_project()
+    services.api.crud.Projects().create_project(db, project)
+    leader_client = _mock_orca_leader(projects_follower)
+
+    projects_follower.patch_project(
+        db, project.metadata.name, {"spec": {"description": "new description"}}
+    )
+
+    leader_client.update_project.assert_called_once()
+    patched_project = leader_client.update_project.call_args.args[2]
+    assert patched_project.spec.description == "new description"
+    leader_client.store_project.assert_not_called()
 
 
 @pytest.mark.parametrize("field", ["source", "description", "owner"])
@@ -648,7 +693,7 @@ async def test_initialize_with_orca_leader(monkeypatch):
     # _start_periodic_followers_sync_trigger). This test runs as chief (the default role), so
     # it exercises the direct-trigger path.
     monkeypatch.setattr(
-        framework.utils.clients.iguazio.v4.Client,
+        framework.utils.clients.orca.v1.Client,
         "trigger_followers_sync",
         lambda self: None,
     )
@@ -656,11 +701,11 @@ async def test_initialize_with_orca_leader(monkeypatch):
     monkeypatch.setattr(
         mlrun.mlconf.httpdb.projects, "periodic_sync_interval", "0 seconds"
     )
-    monkeypatch.setattr(mlrun.mlconf, "iguazio_api_url", "http://orca-api-url:8080")
+    monkeypatch.setattr(mlrun.mlconf, "orca_api_url", "http://orca-api-url:8080")
     projects_follower = framework.utils.projects.follower.Member()
     projects_follower.initialize()
     assert isinstance(
-        projects_follower._leader_client, framework.utils.clients.iguazio.v4.Client
+        projects_follower._leader_client, framework.utils.clients.orca.v1.Client
     )
     assert not projects_follower._followers_sync_ready.is_set()
     projects_follower.start()
@@ -686,10 +731,10 @@ async def test_initialize_with_orca_leader_worker_delegates_to_chief(monkeypatch
     monkeypatch.setattr(
         mlrun.mlconf.httpdb.projects, "periodic_sync_interval", "0 seconds"
     )
-    monkeypatch.setattr(mlrun.mlconf, "iguazio_api_url", "http://orca-api-url:8080")
+    monkeypatch.setattr(mlrun.mlconf, "orca_api_url", "http://orca-api-url:8080")
     trigger_calls = {"n": 0}
     monkeypatch.setattr(
-        framework.utils.clients.iguazio.v4.Client,
+        framework.utils.clients.orca.v1.Client,
         "trigger_followers_sync",
         lambda self: trigger_calls.__setitem__("n", trigger_calls["n"] + 1),
     )
@@ -714,7 +759,7 @@ async def test_initialize_with_orca_leader_worker_delegates_to_chief(monkeypatch
 
 def test_initialize_with_orca_leader_requires_api_url(monkeypatch):
     monkeypatch.setattr(mlrun.mlconf.httpdb.projects, "leader", "orca")
-    monkeypatch.setattr(mlrun.mlconf, "iguazio_api_url", "")
+    monkeypatch.setattr(mlrun.mlconf, "orca_api_url", "")
     projects_follower = framework.utils.projects.follower.Member()
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
         projects_follower.initialize()
@@ -910,6 +955,16 @@ def _generate_project(
             state=state,
         ),
     )
+
+
+def _mock_orca_leader(
+    projects_follower: framework.utils.projects.follower.Member,
+) -> unittest.mock.MagicMock:
+    projects_follower._leader_name = "orca"
+    projects_follower._leader_client = unittest.mock.MagicMock(
+        spec=framework.utils.clients.orca.v1.Client
+    )
+    return projects_follower._leader_client
 
 
 def _assert_projects_equal(project_1, project_2):

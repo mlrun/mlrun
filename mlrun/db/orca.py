@@ -30,7 +30,7 @@ if typing.TYPE_CHECKING:
 
 # The three shapes MLRun's own project CUD API already accepts interchangeably (see
 # HTTPRunDB.create_project/store_project/patch_project) - before normalization to
-# orca_projects.ProjectLike via _as_project_like().
+# orca_projects.ProjectLike via as_project_like().
 ProjectInput = typing.Union[
     dict, "mlrun.projects.MlrunProject", "mlrun.common.schemas.Project"
 ]
@@ -88,7 +88,7 @@ class OrcaProjectsClient:
         :return: The created project, or the operation's ``op_id`` if ``wait_for_completion`` is
             ``False``.
         """
-        project_like = _as_project_like(project)
+        project_like = as_project_like(project)
         response, op_id = self._orchestrator.create(project_like)
         if not wait_for_completion:
             return op_id
@@ -130,7 +130,7 @@ class OrcaProjectsClient:
         :return: The updated project, or the operation's ``op_id`` if ``wait_for_completion`` is
             ``False``.
         """
-        project_like = _as_project_like(project)
+        project_like = as_project_like(project)
         response, op_id = self._orchestrator.update(name, project_like)
         if not wait_for_completion:
             return op_id
@@ -197,7 +197,7 @@ class OrcaProjectsClient:
         :return: The patched project, or the operation's ``op_id`` if ``wait_for_completion`` is
             ``False``.
         """
-        project_like = _as_project_like(project)
+        project_like = as_project_like(project)
         response, op_id = self._orchestrator.patch(name, project_like, patch_mode)
         if not wait_for_completion:
             return op_id
@@ -296,7 +296,7 @@ class OrcaProjectsClient:
         return response
 
 
-def _as_project_like(project: ProjectInput) -> orca_projects.ProjectLike:
+def as_project_like(project: ProjectInput) -> orca_projects.ProjectLike:
     """Normalize ``project`` into something with ``.metadata``/``.spec`` attribute access - the
     shape :func:`mlrun.utils.orca_projects.resolve_project_body` expects.
 

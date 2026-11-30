@@ -299,6 +299,104 @@ def test_patch_project_orca_leader_only_updates(
     leader_client.store_project.assert_not_called()
 
 
+@pytest.fixture()
+def orca_follower_session(
+    db: sqlalchemy.orm.Session, monkeypatch: pytest.MonkeyPatch
+) -> sqlalchemy.orm.Session:
+    # The locked local write opens its own session
+    monkeypatch.setattr("framework.db.session.create_session", lambda: db)
+    monkeypatch.setattr("framework.db.session.close_session", lambda session: None)
+    return db
+
+
+@pytest.mark.parametrize(
+    "description, params, expect_leader_call",
+    [
+        ("some description", {"lr": "0.1"}, False),
+        ("new description", None, True),
+        ("new description", {"lr": "0.1"}, True),
+    ],
+    ids=["mlrun-fields-only", "orca-fields-only", "mixed"],
+)
+def test_store_project_orca_leader_updates_orca_only_when_common_fields_change(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    description: str,
+    params: dict | None,
+    expect_leader_call: bool,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(db, _generate_project())
+    leader_client = _mock_orca_leader(projects_follower)
+    project = _generate_project(description=description)
+    project.spec.params = params
+
+    stored_project, running_in_background = projects_follower.store_project(
+        db, project.metadata.name, project
+    )
+
+    assert running_in_background is False
+    assert leader_client.update_project.called is expect_leader_call
+    leader_client.store_project.assert_not_called()
+    # the leader is mocked, so the common fields stay as stored until Orca's own update
+    assert stored_project.spec.description == "some description"
+    assert stored_project.spec.params == params
+
+
+def test_patch_project_orca_leader_mlrun_fields_only_skips_leader(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(db, _generate_project())
+    leader_client = _mock_orca_leader(projects_follower)
+
+    patched_project, _ = projects_follower.patch_project(
+        db, "project-name", {"spec": {"params": {"lr": "0.1"}}}
+    )
+
+    leader_client.update_project.assert_not_called()
+    assert patched_project.spec.params == {"lr": "0.1"}
+
+
+@pytest.mark.parametrize(
+    "description, expected_error",
+    [
+        # nothing reached Orca, so the local error is raised as is
+        ("some description", mlrun.errors.MLRunPreconditionFailedError),
+        ("new description", mlrun.errors.MLRunProjectPartialSaveError),
+    ],
+)
+def test_store_project_orca_leader_local_write_failure(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    monkeypatch: pytest.MonkeyPatch,
+    description: str,
+    expected_error: type[Exception],
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(db, _generate_project())
+    _mock_orca_leader(projects_follower)
+    monkeypatch.setattr(
+        services.api.crud.Projects,
+        "store_project_mlrun_fields",
+        unittest.mock.Mock(
+            side_effect=mlrun.errors.MLRunPreconditionFailedError("busy")
+        ),
+    )
+    project = _generate_project(description=description)
+    project.spec.params = {"lr": "0.1"}
+
+    with pytest.raises(expected_error) as exc:
+        projects_follower.store_project(db, project.metadata.name, project)
+
+    if expected_error is mlrun.errors.MLRunProjectPartialSaveError:
+        assert str(exc.value) == (
+            "Project 'project-name': description were saved. MLRun settings (params) "
+            "were not saved: busy. Run project.save() again to apply them."
+        )
+
+
 @pytest.mark.parametrize("field", ["source", "description", "owner"])
 def test_store_project_field_at_max_length(
     db: sqlalchemy.orm.Session,

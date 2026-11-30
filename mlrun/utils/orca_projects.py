@@ -17,6 +17,7 @@
 from Orca's actual contract.
 """
 
+import types
 import typing
 import uuid
 
@@ -42,6 +43,21 @@ _SETTLED_ORCA_STATES = (
     mlrun.common.schemas.ProjectState.online,
     mlrun.common.schemas.ProjectState.archived,
 )
+
+# The fields Orca owns (its "common set"). Every other project field is MLRun's own.
+ORCA_METADATA_FIELDS = ("labels", "annotations")
+ORCA_SPEC_FIELDS = ("owner", "description", "desired_state")
+_ORCA_FIELDS_BY_SECTION = {
+    "metadata": ORCA_METADATA_FIELDS,
+    "spec": ORCA_SPEC_FIELDS,
+}
+_BODY_KEY_TO_FIELD = {
+    "owner": "owner",
+    "description": "description",
+    "desiredState": "desired_state",
+    "labels": "labels",
+    "annotations": "annotations",
+}
 
 
 class ActionExecutionState(mlrun.common.types.StrEnum):
@@ -87,7 +103,7 @@ class ProjectStatusLike(typing.Protocol):
 class ProjectLike(typing.Protocol):
     """Structural shape this package's Orca project-sync code needs. Satisfied by
     :class:`~mlrun.projects.MlrunProject`, :class:`mlrun.common.schemas.Project`, and the
-    ``types.SimpleNamespace`` :func:`mlrun.db.orca._as_project_like` builds from a dict - the
+    ``types.SimpleNamespace`` :func:`mlrun.db.orca.as_project_like` builds from a dict - the
     three shapes MLRun's own project CUD API already accepts interchangeably.
 
     Deliberately duck-typed rather than always coercing to a real
@@ -161,6 +177,99 @@ def resolve_project_body(
     if project.metadata.annotations:
         body["annotations"] = project.metadata.annotations
     return body
+
+
+def changed_orca_fields(
+    project: ProjectLike, baseline: ProjectLike | None
+) -> list[str]:
+    """List the fields Orca owns (owner, description, labels, annotations, desired state) that
+    saving ``project`` changes, compared with ``baseline``.
+
+    Both sides are normalised with :func:`resolve_project_body`, so empty and missing values are
+    equal. ``prevOpId`` is ignored. An owner of ``None`` means "keep the stored owner", so it
+    counts as unchanged. ``desired_state`` is compared with the baseline's ``status.state``, since
+    that is what Orca applied; a missing one means ``online``. Without a baseline every field
+    counts as changed.
+
+    :param project: The project being saved.
+    :param baseline: MLRun's stored project, or ``None`` if there is none.
+    :return: The names of the changed fields, sorted.
+    """
+    desired = _comparable_orca_fields(project)
+    if baseline is None:
+        return sorted(desired)
+    baseline_status = getattr(baseline, "status", None)
+    current = _comparable_orca_fields(
+        types.SimpleNamespace(
+            metadata=baseline.metadata,
+            spec=types.SimpleNamespace(
+                owner=baseline.spec.owner,
+                description=baseline.spec.description,
+                desired_state=baseline_status.state if baseline_status else None,
+            ),
+        )
+    )
+    if project.spec.owner is None:
+        desired.pop("owner")
+        current.pop("owner")
+    return sorted(
+        field
+        for field in desired.keys() | current.keys()
+        if desired.get(field) != current.get(field)
+    )
+
+
+def changed_mlrun_fields(project_spec: dict, baseline_spec: dict | None) -> list[str]:
+    """List the MLRun-only spec fields (everything but the ones Orca owns) that differ between
+    two project spec dicts. Empty and missing values are equal.
+
+    :param project_spec: The spec being saved.
+    :param baseline_spec: The stored spec, or ``None`` if there is none.
+    :return: The names of the changed fields, sorted.
+    """
+    baseline_spec = baseline_spec or {}
+    return sorted(
+        field
+        for field in project_spec.keys() | baseline_spec.keys()
+        if field not in ORCA_SPEC_FIELDS
+        and (project_spec.get(field) or None) != (baseline_spec.get(field) or None)
+    )
+
+
+def split_patch(patch: dict) -> tuple[dict, dict]:
+    """Split a ``patch_project`` body into the part Orca owns and the part MLRun owns.
+
+    For example, ``{"metadata": {"labels": {"a": "b"}}, "spec": {"params": {"x": 1}}}`` splits
+    into ``{"metadata": {"labels": {"a": "b"}}}`` and ``{"spec": {"params": {"x": 1}}}``.
+
+    :param patch: The patch body.
+    :return: ``(orca_patch, mlrun_patch)``, either empty if the patch has no such fields.
+    """
+    orca_patch, mlrun_patch = {}, {}
+    for section, value in patch.items():
+        orca_fields = _ORCA_FIELDS_BY_SECTION.get(section)
+        if not orca_fields or not isinstance(value, dict):
+            mlrun_patch[section] = value
+            continue
+        orca_part = {k: v for k, v in value.items() if k in orca_fields}
+        # the name is already in the request path
+        mlrun_part = {
+            k: v
+            for k, v in value.items()
+            if k not in orca_fields and (section, k) != ("metadata", "name")
+        }
+        if orca_part:
+            orca_patch[section] = orca_part
+        if mlrun_part:
+            mlrun_patch[section] = mlrun_part
+    return orca_patch, mlrun_patch
+
+
+def _comparable_orca_fields(project: ProjectLike) -> dict:
+    body = resolve_project_body(project, prev_op_id=None)
+    body.pop("prevOpId")
+    body.setdefault("desiredState", str(mlrun.common.schemas.ProjectState.online))
+    return {_BODY_KEY_TO_FIELD[key]: value for key, value in body.items()}
 
 
 def extract_op_id(body: dict) -> uuid.UUID | str:

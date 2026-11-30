@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import json
 import unittest.mock
 import uuid
@@ -285,6 +286,84 @@ class TestOrcaProjectsClient:
         assert sent["annotations"] == {"note": "x"}
         assert sent["prevOpId"] == op_id
         assert sent["desiredState"] == "online"
+
+    @pytest.mark.parametrize(
+        "patch_body, expected_sent",
+        [
+            # explicit empty values clear
+            (
+                {
+                    "metadata": {"labels": {}, "annotations": {}},
+                    "spec": {"description": ""},
+                },
+                {"labels": {}, "annotations": {}, "description": ""},
+            ),
+            # omitted fields keep Orca's values
+            (
+                {"spec": {"owner": "jsmith"}},
+                {
+                    "labels": {"team": "ds"},
+                    "annotations": {"note": "x"},
+                    "description": "old desc",
+                },
+            ),
+        ],
+        ids=["clear", "omitted"],
+    )
+    def test_patch_project_clears_only_explicit_empty_fields(
+        self, requests_mock, orca_client, patch_body, expected_sent
+    ):
+        op_id = str(uuid.uuid4())
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p6",
+            json={
+                "metadata": {
+                    "name": "p6",
+                    "labels": {"team": "ds"},
+                    "annotations": {"note": "x"},
+                },
+                "spec": {"owner": "jsmith", "description": "old desc"},
+                "status": {"state": "online", "opId": op_id, "updatedAt": None},
+            },
+        )
+        requests_mock.patch(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p6",
+            json={"status": {"opId": op_id}},
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "succeeded"}}]},
+        )
+
+        orca_client.patch_project("p6", patch_body)
+
+        (patch_request,) = [
+            r for r in requests_mock.request_history if r.method == "PATCH"
+        ]
+        sent = patch_request.json()
+        assert {key: sent.get(key) for key in expected_sent} == expected_sent
+
+    def test_update_project_sends_cleared_fields_as_empty(
+        self, requests_mock, orca_client
+    ):
+        op_id = str(uuid.uuid4())
+        requests_mock.put(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p1",
+            json=_project_wire_body("p1", op_id, "online"),
+            status_code=200,
+        )
+        project = _mlrun_project("p1", owner="jsmith")
+        project.status.op_id = op_id
+
+        orca_client.update_project(
+            "p1", project, cleared_fields=["description", "labels"]
+        )
+
+        sent = requests_mock.request_history[-1].json()
+        assert sent["description"] == ""
+        assert sent["labels"] == {}
+        assert "annotations" not in sent
 
     def test_update_project_archives_from_mlrun_project_dict(
         self, requests_mock, orca_client
@@ -797,6 +876,47 @@ class TestHTTPRunDBOrcaProjectUpdate:
         (put,) = self._calls(mock_api_call, "PUT")
         # the PUT carries Orca's new CAS token, in case the server has to forward it again
         assert json.loads(put.kwargs["body"])["status"]["op_id"] == "op-b"
+
+    @pytest.mark.parametrize(
+        "project_overrides, expected_cleared",
+        [
+            ({"spec": {"description": ""}}, ["description"]),
+            ({"metadata": {"labels": {}}}, ["labels"]),
+            ({"metadata": {"annotations": {}}}, ["annotations"]),
+            # a changed non-empty value is a regular update
+            ({"metadata": {"labels": {"team": "ml"}}}, []),
+        ],
+        ids=["description", "labels", "annotations", "non-empty-change"],
+    )
+    def test_store_clears_common_fields_in_orca(
+        self, db, project_overrides, expected_cleared
+    ):
+        stored = _stored_project_dict("op-a")
+        stored["metadata"]["annotations"] = {"note": "x"}
+        project = copy.deepcopy(stored)
+        for section, values in project_overrides.items():
+            project[section].update(values)
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, stored):
+            db.store_project("p1", project)
+
+        assert (
+            db._projects_client.update_project.call_args.kwargs["cleared_fields"]
+            == expected_cleared
+        )
+
+    def test_store_empty_common_fields_unchanged_skips_orca(self, db):
+        stored = _stored_project_dict("op-a")
+        stored["spec"].pop("description")
+        project = copy.deepcopy(stored)
+        project["spec"]["description"] = ""
+        project["metadata"]["annotations"] = {}
+        with self._mock_api(db, stored):
+            db.store_project("p1", project)
+
+        db._projects_client.update_project.assert_not_called()
 
     def test_store_without_baseline_updates_orca(self, db):
         db._projects_client.update_project.return_value = (

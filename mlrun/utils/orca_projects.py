@@ -51,6 +51,9 @@ _ORCA_FIELDS_BY_SECTION = {
     "metadata": ORCA_METADATA_FIELDS,
     "spec": ORCA_SPEC_FIELDS,
 }
+# The type of the explicit empty value that clears each field in an Orca update. Orca keeps the stored value
+# of a field the request leaves out.
+_CLEARED_VALUES = {"description": str, "labels": dict, "annotations": dict}
 _BODY_KEY_TO_FIELD = {
     "owner": "owner",
     "description": "description",
@@ -130,7 +133,9 @@ _NO_PREV_OP_ID = object()
 
 
 def resolve_project_body(
-    project: ProjectLike, prev_op_id: uuid.UUID | str | None = _NO_PREV_OP_ID
+    project: ProjectLike,
+    prev_op_id: uuid.UUID | str | None = _NO_PREV_OP_ID,
+    cleared_fields: typing.Collection[str] = (),
 ) -> dict:
     """Build the flat request body Orca's create/update/patch endpoints expect.
 
@@ -154,6 +159,9 @@ def resolve_project_body(
     :param project: The project's desired state.
     :param prev_op_id: The CAS witness for an update/patch - the ``op_id`` last observed by the
         caller. Omit for a create.
+    :param cleared_fields: Fields the caller cleared (see :func:`cleared_orca_fields`). Empty
+        values are left out of the body, which makes Orca keep the stored value, so these are
+        sent as an explicit ``""`` or ``{}`` instead. Only for an update/patch.
     :return: The JSON-serializable request body.
     """
     if prev_op_id is _NO_PREV_OP_ID:
@@ -176,6 +184,8 @@ def resolve_project_body(
         body["labels"] = project.metadata.labels
     if project.metadata.annotations:
         body["annotations"] = project.metadata.annotations
+    for field in cleared_fields:
+        body.setdefault(field, _CLEARED_VALUES[field]())
     return body
 
 
@@ -217,6 +227,25 @@ def changed_orca_fields(
         for field in desired.keys() | current.keys()
         if desired.get(field) != current.get(field)
     )
+
+
+def cleared_orca_fields(
+    project: ProjectLike, baseline: ProjectLike | None
+) -> list[str]:
+    """List the fields Orca owns that saving ``project`` clears: description, labels or
+    annotations that are empty (or ``None``) in ``project`` but not in ``baseline``. A field that
+    is empty on both sides isn't cleared, so it is still left out of Orca's request.
+
+    :param project: The project being saved.
+    :param baseline: MLRun's stored project, or ``None`` if there is none.
+    :return: The names of the cleared fields, sorted.
+    """
+    desired = _comparable_orca_fields(project)
+    return [
+        field
+        for field in changed_orca_fields(project, baseline)
+        if field in _CLEARED_VALUES and field not in desired
+    ]
 
 
 def changed_mlrun_fields(project_spec: dict, baseline_spec: dict | None) -> list[str]:

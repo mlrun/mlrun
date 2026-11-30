@@ -3515,13 +3515,19 @@ class HTTPRunDB(RunDBInterface):
             baseline = self.get_project(name)
         except mlrun.errors.MLRunNotFoundError:
             baseline = None
+        project_like = mlrun.db.orca.as_project_like(project)
         saved_fields = mlrun.utils.orca_projects.changed_orca_fields(
-            mlrun.db.orca.as_project_like(project), baseline
+            project_like, baseline
         )
         orca_project = None
         if saved_fields:
             orca_project = projects_client.update_project(
-                name, project, wait_for_completion=True
+                name,
+                project,
+                wait_for_completion=True,
+                cleared_fields=mlrun.utils.orca_projects.cleared_orca_fields(
+                    project_like, baseline
+                ),
             )
             # If MLRun hasn't applied this update yet, the server forwards it again, so it
             # needs the new CAS token

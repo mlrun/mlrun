@@ -397,6 +397,112 @@ def test_store_project_orca_leader_local_write_failure(
         )
 
 
+def _stored_project_with_common_fields() -> mlrun.common.schemas.Project:
+    project = _generate_project(labels={"team": "ds"})
+    project.metadata.annotations = {"note": "x"}
+    return project
+
+
+@pytest.mark.parametrize(
+    "cleared_field, set_empty",
+    [
+        ("description", lambda project: setattr(project.spec, "description", "")),
+        ("labels", lambda project: setattr(project.metadata, "labels", {})),
+        ("annotations", lambda project: setattr(project.metadata, "annotations", {})),
+    ],
+)
+def test_store_project_orca_leader_clears_common_field(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    cleared_field: str,
+    set_empty,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(
+        db, _stored_project_with_common_fields()
+    )
+    leader_client = _mock_orca_leader(projects_follower)
+    project = _stored_project_with_common_fields()
+    set_empty(project)
+
+    projects_follower.store_project(db, project.metadata.name, project)
+
+    assert leader_client.update_project.call_args.kwargs["cleared_fields"] == [
+        cleared_field
+    ]
+
+
+def test_store_project_orca_leader_omitted_common_fields_are_not_cleared(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(
+        db, _stored_project_with_common_fields()
+    )
+    leader_client = _mock_orca_leader(projects_follower)
+    # the request leaves out labels and annotations; the schema defaults them to {}
+    project = mlrun.common.schemas.Project(
+        metadata=mlrun.common.schemas.ProjectMetadata(name="project-name"),
+        spec=mlrun.common.schemas.ProjectSpec(
+            description="some description", owner="some-owner"
+        ),
+    )
+
+    projects_follower.store_project(db, project.metadata.name, project)
+
+    assert leader_client.update_project.call_args.kwargs["cleared_fields"] == []
+
+
+@pytest.mark.parametrize(
+    "patch, expected_cleared",
+    [
+        ({"metadata": {"labels": {}}}, ["labels"]),
+        ({"metadata": {"annotations": {}}}, ["annotations"]),
+        ({"spec": {"description": ""}}, ["description"]),
+        ({"spec": {"description": None}}, ["description"]),
+    ],
+)
+def test_patch_project_orca_leader_clears_common_field(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    patch: dict,
+    expected_cleared: list[str],
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(
+        db, _stored_project_with_common_fields()
+    )
+    leader_client = _mock_orca_leader(projects_follower)
+
+    projects_follower.patch_project(db, "project-name", patch)
+
+    assert (
+        leader_client.update_project.call_args.kwargs["cleared_fields"]
+        == expected_cleared
+    )
+
+
+def test_patch_project_orca_leader_omitted_common_fields_keep_values(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(
+        db, _stored_project_with_common_fields()
+    )
+    leader_client = _mock_orca_leader(projects_follower)
+
+    patched_project, _ = projects_follower.patch_project(
+        db, "project-name", {"spec": {"params": {"lr": "0.1"}}}
+    )
+
+    leader_client.update_project.assert_not_called()
+    assert patched_project.metadata.labels == {"team": "ds"}
+    assert patched_project.metadata.annotations == {"note": "x"}
+    assert patched_project.spec.description == "some description"
+
+
 @pytest.mark.parametrize("field", ["source", "description", "owner"])
 def test_store_project_field_at_max_length(
     db: sqlalchemy.orm.Session,

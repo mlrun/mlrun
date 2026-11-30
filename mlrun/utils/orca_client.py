@@ -105,12 +105,15 @@ class ProjectsOrchestrator:
         name: str,
         project: orca_projects.ProjectLike,
         observed_op_id: uuid.UUID | str | None = None,
+        cleared_fields: typing.Collection[str] = (),
     ) -> tuple[requests.Response, uuid.UUID | str]:
         """``PUT`` a project's desired state. Resolves the CAS witness (``prev_op_id``) first
         if the caller didn't supply one. May settle synchronously (200) or asynchronously (202).
 
         :param observed_op_id: The project's current ``op_id``, if already read from Orca -
             used as the CAS witness instead of reading it again.
+        :param cleared_fields: Fields to send as explicitly empty, see
+            :func:`mlrun.utils.orca_projects.cleared_orca_fields`.
         :return: The raw response, and the ``op_id`` this update minted.
         """
         prev_op_id = self.resolve_prev_op_id(
@@ -121,7 +124,9 @@ class ProjectsOrchestrator:
             "PUT",
             orca_projects.PROJECT_ENDPOINT_TEMPLATE.format(name=name),
             f"Failed updating project {name} in Orca",
-            json=orca_projects.resolve_project_body(project, prev_op_id),
+            json=orca_projects.resolve_project_body(
+                project, prev_op_id, cleared_fields=cleared_fields
+            ),
         )
         return response, orca_projects.extract_op_id(response.json())
 
@@ -144,7 +149,11 @@ class ProjectsOrchestrator:
             "PATCH",
             orca_projects.PROJECT_ENDPOINT_TEMPLATE.format(name=name),
             f"Failed patching project {name} in Orca",
-            json=orca_projects.resolve_project_body(merged, current.status.op_id),
+            json=orca_projects.resolve_project_body(
+                merged,
+                current.status.op_id,
+                cleared_fields=orca_projects.cleared_orca_fields(merged, current),
+            ),
         )
         return response, orca_projects.extract_op_id(response.json())
 
@@ -306,6 +315,11 @@ class ProjectsOrchestrator:
         mergedeep.merge(
             merged_common, patch_common, strategy=patch_mode.to_mergedeep_strategy()
         )
+        # Merging an empty map changes nothing, so an explicit {} that replaces clears here
+        if patch_mode == mlrun.common.schemas.PatchMode.replace:
+            for key in ("labels", "annotations"):
+                if patch_common.get(key) == {}:
+                    merged_common[key] = {}
         return types.SimpleNamespace(
             metadata=types.SimpleNamespace(
                 name=current.metadata.name,

@@ -364,3 +364,50 @@ def test_split_patch():
         "spec": {"params": {"x": 1}},
         "status": {"state": "online"},
     }
+
+
+@pytest.mark.parametrize(
+    "project, expected",
+    [
+        (
+            _project(owner="jsmith", description="", labels={}, annotations={}),
+            ["annotations", "description", "labels"],
+        ),
+        # None after the stored project had a value is a clear too
+        (_project(owner="jsmith", labels={"a": "b"}), ["annotations", "description"]),
+        # a changed non-empty value isn't a clear
+        (
+            _project(
+                owner="jsmith",
+                description="new",
+                labels={"a": "c"},
+                annotations={"a": "c"},
+            ),
+            [],
+        ),
+    ],
+)
+def test_cleared_orca_fields(project, expected):
+    stored = _stored(labels={"a": "b"}, annotations={"a": "b"})
+    assert orca_projects.cleared_orca_fields(project, stored) == expected
+
+
+def test_cleared_orca_fields_empty_to_empty_is_not_a_change():
+    project = _project(owner="jsmith", description="", labels={}, annotations={})
+    stored = _stored(description=None)
+    assert orca_projects.changed_orca_fields(project, stored) == []
+    assert orca_projects.cleared_orca_fields(project, stored) == []
+    assert orca_projects.cleared_orca_fields(project, None) == []
+
+
+def test_resolve_project_body_sends_cleared_fields_as_empty():
+    project = _project(owner="jsmith", labels={"keep": "1"})
+    body = orca_projects.resolve_project_body(
+        project, "op-1", cleared_fields=["description", "annotations"]
+    )
+    assert body["description"] == ""
+    assert body["annotations"] == {}
+    # not cleared, so the value goes through
+    assert body["labels"] == {"keep": "1"}
+    # without cleared fields an empty value is left out, so Orca keeps the stored one
+    assert "description" not in orca_projects.resolve_project_body(project, "op-1")

@@ -239,6 +239,8 @@ class Member(
             strategy = patch_mode.to_mergedeep_strategy()
             current_project_dict = current_project.dict(exclude_unset=True)
             mergedeep.merge(current_project_dict, project, strategy=strategy)
+            if self._leader_name == "orca":
+                _apply_cleared_orca_fields(current_project_dict, project, patch_mode)
             patched_project = mlrun.common.schemas.Project(**current_project_dict)
             if self._leader_name == "orca":
                 # A patch only ever updates - it must not (re-)create a project Orca holds
@@ -435,7 +437,11 @@ class Member(
         )
         if saved_fields:
             self._leader_client.update_project(
-                auth_info.session, name, project, auth_info
+                auth_info.session,
+                name,
+                project,
+                auth_info,
+                cleared_fields=_cleared_orca_fields(project, stored_project),
             )
         try:
             services.api.crud.Projects().store_project_mlrun_fields(name, project)
@@ -636,3 +642,38 @@ class Member(
             if latest_updated_at < epoch:
                 latest_updated_at = epoch
             self._synced_until_datetime = latest_updated_at
+
+
+def _cleared_orca_fields(
+    project: mlrun.common.schemas.Project, stored_project: mlrun.common.schemas.Project
+) -> list[str]:
+    # A field the request left out isn't cleared, even though the schema defaults it to empty
+    return [
+        field
+        for field in mlrun.utils.orca_projects.cleared_orca_fields(
+            project, stored_project
+        )
+        if field
+        in (
+            project.metadata
+            if field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS
+            else project.spec
+        ).model_fields_set
+    ]
+
+
+def _apply_cleared_orca_fields(
+    patched_project: dict,
+    patch: dict,
+    patch_mode: mlrun.common.schemas.PatchMode,
+) -> None:
+    # Merging an empty map changes nothing, so an explicit {} (or a None) for labels or
+    # annotations that replaces clears them. A key the patch leaves out keeps its value.
+    if patch_mode != mlrun.common.schemas.PatchMode.replace:
+        return
+    metadata = patch.get("metadata")
+    if not isinstance(metadata, dict):
+        return
+    for field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS:
+        if field in metadata and not metadata[field]:
+            patched_project.setdefault("metadata", {})[field] = {}

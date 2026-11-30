@@ -108,6 +108,7 @@ class OrcaProjectsClient:
         name: str,
         project: ProjectInput,
         wait_for_completion: typing.Literal[True] = True,
+        cleared_fields: typing.Collection[str] = (),
     ) -> "mlrun.projects.MlrunProject": ...
     @typing.overload
     def update_project(
@@ -115,9 +116,14 @@ class OrcaProjectsClient:
         name: str,
         project: ProjectInput,
         wait_for_completion: typing.Literal[False],
+        cleared_fields: typing.Collection[str] = (),
     ) -> uuid.UUID: ...
     def update_project(
-        self, name: str, project: ProjectInput, wait_for_completion: bool = True
+        self,
+        name: str,
+        project: ProjectInput,
+        wait_for_completion: bool = True,
+        cleared_fields: typing.Collection[str] = (),
     ) -> typing.Union["mlrun.projects.MlrunProject", uuid.UUID]:
         """Update (``PUT``) a project directly in Orca.
 
@@ -127,11 +133,15 @@ class OrcaProjectsClient:
         :param wait_for_completion: Block until Orca's update operation reaches a terminal state
             and return the resulting project. If ``False``, return the operation's ``op_id``
             immediately instead.
+        :param cleared_fields: Fields to send as explicitly empty, so Orca clears them, see
+            :func:`mlrun.utils.orca_projects.cleared_orca_fields`.
         :return: The updated project, or the operation's ``op_id`` if ``wait_for_completion`` is
             ``False``.
         """
         project_like = as_project_like(project)
-        response, op_id = self._orchestrator.update(name, project_like)
+        response, op_id = self._orchestrator.update(
+            name, project_like, cleared_fields=cleared_fields
+        )
         if not wait_for_completion:
             return op_id
         # Orca may turn a PUT into a create, which must stay strict

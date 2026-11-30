@@ -76,7 +76,16 @@ type Server struct {
 	monitoringInterval time.Duration
 
 	listRunsChunkSize int
+
+	// a log item that is restarted by the monitor and finds no pods this many consecutive times is dropped
+	// from the state. zero disables it
+	maxConsecutivePodNotFound int
+	podNotFoundCounts         map[string]int
+	podNotFoundCountsLock     sync.Mutex
 }
+
+// errNoPodsFound is the root cause of a start log attempt in which no pods were found for the run
+var errNoPodsFound = errors.New("No pods found")
 
 // NewLogCollectorServer creates a new log collector server
 func NewLogCollectorServer(logger logger.Logger,
@@ -93,7 +102,8 @@ func NewLogCollectorServer(logger logger.Logger,
 	getLogsBufferSizeBytes,
 	logTimeUpdateBytesInterval,
 	advancedLogLevel,
-	listRunsChunkSize int) (*Server, error) {
+	listRunsChunkSize,
+	maxConsecutivePodNotFound int) (*Server, error) {
 	abstractServer, err := framework.NewAbstractMlrunGRPCServer(logger, nil)
 	if err != nil {
 		return nil, errors.Wrap(err, "Failed to create abstract server")
@@ -174,6 +184,8 @@ func NewLogCollectorServer(logger logger.Logger,
 		startLogsFindingPodsTimeout:  15 * time.Second,
 		advancedLogLevel:             advancedLogLevel,
 		listRunsChunkSize:            listRunsChunkSize,
+		maxConsecutivePodNotFound:    maxConsecutivePodNotFound,
+		podNotFoundCounts:            map[string]int{},
 	}, nil
 }
 
@@ -260,7 +272,7 @@ func (s *Server) StartLog(ctx context.Context,
 			if err != nil {
 				return true, errors.Wrap(err, "Failed to list pods")
 			} else if pods == nil || len(pods.Items) == 0 {
-				return true, errors.Errorf("No pods found for run uid '%s'", request.RunUID)
+				return true, errors.Wrapf(errNoPodsFound, "No pods found for run uid '%s'", request.RunUID)
 			}
 
 			// found pods. we take the first pod because each run has a single pod.
@@ -572,6 +584,7 @@ func (s *Server) StopLogs(ctx context.Context, request *protologcollector.StopLo
 
 	// remove each run uid from the state
 	for _, runUID := range request.RunUIDs {
+		s.resetPodNotFoundCount(runUID, request.Project)
 
 		// remove item from state manifest
 		if err := s.stateManifest.RemoveLogItem(ctx, runUID, request.Project); err != nil {
@@ -1143,8 +1156,14 @@ func (s *Server) monitorLogCollection(ctx context.Context) {
 							"project", logItem.Project,
 							"err", common.GetErrorStack(err, 10),
 						)
+						if errors.Is(err, errNoPodsFound) {
+							s.recordPodNotFound(ctx, logItem.RunUID, logItem.Project)
+						} else {
+							s.resetPodNotFoundCount(logItem.RunUID, logItem.Project)
+						}
 						return errors.Wrapf(err, "Failed to start log collection for log item %s", logItem.RunUID)
 					}
+					s.resetPodNotFoundCount(logItem.RunUID, logItem.Project)
 					return nil
 				})
 			}
@@ -1220,6 +1239,57 @@ func (s *Server) isPodPendingError(err error) bool {
 	}
 
 	return false
+}
+
+// recordPodNotFound counts a consecutive start log attempt of a log item that found no pods.
+// Once the limit is reached the item is removed from the state
+func (s *Server) recordPodNotFound(ctx context.Context, runUID, project string) {
+	if s.maxConsecutivePodNotFound <= 0 {
+		return
+	}
+
+	key := s.podNotFoundCountKey(runUID, project)
+	s.podNotFoundCountsLock.Lock()
+	s.podNotFoundCounts[key]++
+	count := s.podNotFoundCounts[key]
+	s.podNotFoundCountsLock.Unlock()
+
+	if count < s.maxConsecutivePodNotFound {
+		return
+	}
+
+	s.Logger.WarnWithCtx(ctx,
+		"Reached the consecutive no pods found limit for log item, removing it from the state",
+		"runUID", runUID,
+		"project", project,
+		"attempts", count)
+	if err := s.stateManifest.RemoveLogItem(ctx, runUID, project); err != nil {
+		s.Logger.WarnWithCtx(ctx,
+			"Failed to remove log item from state manifest",
+			"runUID", runUID,
+			"project", project,
+			"err", common.GetErrorStack(err, 10))
+		return
+	}
+	if err := s.currentState.RemoveLogItem(ctx, runUID, project); err != nil {
+		s.Logger.WarnWithCtx(ctx,
+			"Failed to remove log item from in memory state",
+			"runUID", runUID,
+			"project", project,
+			"err", common.GetErrorStack(err, 10))
+	}
+	s.resetPodNotFoundCount(runUID, project)
+}
+
+// resetPodNotFoundCount clears the consecutive "no pods found" count of a log item
+func (s *Server) resetPodNotFoundCount(runUID, project string) {
+	s.podNotFoundCountsLock.Lock()
+	defer s.podNotFoundCountsLock.Unlock()
+	delete(s.podNotFoundCounts, s.podNotFoundCountKey(runUID, project))
+}
+
+func (s *Server) podNotFoundCountKey(runUID, project string) string {
+	return project + "/" + runUID
 }
 
 func (s *Server) getLogItemsToStart(ctx context.Context, projectRunUIDsInProgress *sync.Map) []statestore.LogItem {

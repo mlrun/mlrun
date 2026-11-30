@@ -1340,6 +1340,59 @@ def test_delete_project_under_orca_leader_force_delete_cleans_logs(
     )
 
 
+@pytest.mark.parametrize(
+    "method, path",
+    [("POST", "projects"), ("PUT", "projects/project-name")],
+)
+@pytest.mark.parametrize("leader", ["orca", "nop"])
+def test_create_in_background_stores_mlrun_fields_when_online(
+    db: Session,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    leader: str,
+):
+    monkeypatch.setattr(mlrun.mlconf.httpdb.projects, "leader", leader)
+    member = unittest.mock.MagicMock()
+    member.create_project.return_value = (None, True)
+    member.store_project.return_value = (None, True)
+    monkeypatch.setattr(projects_endpoints, "get_project_member", lambda: member)
+    monkeypatch.setattr(
+        projects_endpoints,
+        "_ensure_project_create_or_update_permissions",
+        AsyncMock(),
+    )
+    store_when_online = unittest.mock.Mock(
+        __name__="store_project_mlrun_fields_when_online"
+    )
+    monkeypatch.setattr(
+        services.api.crud.Projects,
+        "store_project_mlrun_fields_when_online",
+        store_when_online,
+    )
+
+    response = client.request(
+        method,
+        path,
+        params={"wait-for-completion": False},
+        json={
+            "metadata": {"name": "project-name"},
+            "spec": {"params": {"lr": "0.1"}, "source": "git://repo"},
+        },
+    )
+
+    assert response.status_code == HTTPStatus.ACCEPTED.value
+    if leader != "orca":
+        store_when_online.assert_not_called()
+        return
+    store_when_online.assert_called_once()
+    name, project = store_when_online.call_args.args
+    assert name == "project-name"
+    assert project.spec.params == {"lr": "0.1"}
+    assert project.spec.source == "git://repo"
+
+
 def test_project_with_invalid_node_selector(
     db: Session,
     client: TestClient,

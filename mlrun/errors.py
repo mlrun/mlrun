@@ -217,29 +217,39 @@ class MLRunRuntimeError(MLRunHTTPStatusError, RuntimeError):
 
 
 class MLRunProjectPartialSaveError(MLRunRuntimeError):
-    """A project save updated the fields Orca owns, but storing the MLRun-only fields failed.
+    """A project save updated (or created) the project in Orca, but storing the MLRun-only fields
+    failed.
 
-    ``op_id``/``state`` are the project's status after the Orca update, if known, so the caller can
-    retry with a valid CAS token.
+    ``op_id``/``state`` are the project's status after the Orca operation, if known, so the caller
+    can retry with a valid CAS token.
     """
 
     def __init__(
         self,
         project_name: str,
-        saved_fields: list[str],
         not_saved_fields: list[str],
         cause: Exception,
+        saved_fields: list[str] | None = None,
+        created: bool = False,
         op_id: str | None = None,
         state: str | None = None,
     ):
         self.op_id = op_id
         self.state = state
         mlrun_fields = f" ({', '.join(not_saved_fields)})" if not_saved_fields else ""
-        super().__init__(
-            f"Project '{project_name}': {', '.join(saved_fields)} were saved. MLRun settings"
-            f"{mlrun_fields} were not saved: {err_to_str(cause)}. Run project.save() again "
-            "to apply them."
-        )
+        if created:
+            message = (
+                f"Project '{project_name}' was created, but MLRun settings{mlrun_fields} were "
+                f"not applied: {err_to_str(cause)}. Run project.save() once the project is "
+                "online."
+            )
+        else:
+            message = (
+                f"Project '{project_name}': {', '.join(saved_fields or [])} were saved. MLRun "
+                f"settings{mlrun_fields} were not saved: {err_to_str(cause)}. Run "
+                "project.save() again to apply them."
+            )
+        super().__init__(message)
 
 
 class MLRunMissingDependencyError(MLRunInternalServerError):

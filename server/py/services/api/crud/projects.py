@@ -28,6 +28,7 @@ import mlrun.common.formatters
 import mlrun.common.schemas
 import mlrun.errors
 import mlrun.runtimes.constants
+import mlrun.utils.orca_projects
 import mlrun.utils.singleton
 import mlrun_pipelines.client
 from mlrun.utils import logger, retry_until_successful
@@ -1479,6 +1480,45 @@ class Projects(
             self.store_project(session, name, updated)
         finally:
             framework.db.session.close_session(session)
+
+    def store_project_mlrun_fields_when_online(
+        self,
+        name: str,
+        project: mlrun.common.schemas.Project,
+    ) -> None:
+        """
+        Wait for a project Orca is still creating to be online locally, then run
+        :meth:`store_project_mlrun_fields`. Used as a background task for creates that didn't wait
+        for Orca, polling for up to ``httpdb.projects.iguazio_project_states_poll_timeout``.
+
+        :raises mlrun.errors.MLRunRetryExhaustedError: The project didn't become online in time,
+            so its MLRun settings were not stored.
+        """
+        try:
+            retry_until_successful(
+                humanfriendly.parse_timespan(
+                    mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_interval
+                ),
+                humanfriendly.parse_timespan(
+                    mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_timeout
+                ),
+                logger,
+                False,
+                self.store_project_mlrun_fields,
+                name,
+                project,
+            )
+        except mlrun.errors.MLRunRetryExhaustedError as exc:
+            logger.warning(
+                "Failed storing the MLRun settings of a created project, "
+                "project.save() applies them",
+                project=name,
+                fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                    project.dict()["spec"], None
+                ),
+                exc=mlrun.errors.err_to_str(exc),
+            )
+            raise
 
     def get_follower_project_snapshot(
         self,

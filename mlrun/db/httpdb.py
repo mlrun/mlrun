@@ -3629,16 +3629,21 @@ class HTTPRunDB(RunDBInterface):
         self,
         project: Union[dict, mlrun.projects.MlrunProject, mlrun.common.schemas.Project],
     ) -> mlrun.projects.MlrunProject:
-        """Create a new project. A project with the same name must not exist prior to creation."""
-        projects_client = self._resolve_projects_client()
-        if projects_client is not None:
-            return projects_client.create_project(project, wait_for_completion=True)
+        """Create a new project. A project with the same name must not exist prior to creation.
 
-        if isinstance(project, mlrun.common.schemas.Project):
-            project = project.dict()
-        elif isinstance(project, mlrun.projects.MlrunProject):
-            project = project.to_dict()
+        When Orca manages projects, the project is created in Orca (and waited for), then the full
+        project is stored in MLRun, which applies the MLRun-only fields (params, source, node
+        selector, ...).
+
+        :raises mlrun.errors.MLRunProjectPartialSaveError: The project was created in Orca but
+            storing it in MLRun failed.
+        """
+        projects_client = self._resolve_projects_client()
+        project = self._project_as_dict(project)
         project_name = project["metadata"]["name"]
+        if projects_client is not None:
+            return self._create_project_with_orca(projects_client, project)
+
         error_message = f"Failed creating project {project_name}"
         response = self.api_call(
             "POST",
@@ -3651,6 +3656,47 @@ class HTTPRunDB(RunDBInterface):
         if response.status_code == http.HTTPStatus.ACCEPTED:
             return self._wait_for_project_to_reach_terminal_state(project_name)
         return mlrun.projects.MlrunProject.from_dict(response.json())
+
+    def _create_project_with_orca(
+        self, projects_client: mlrun.db.orca.OrcaProjectsClient, project: dict
+    ) -> mlrun.projects.MlrunProject:
+        name = project["metadata"]["name"]
+        mlrun_fields = mlrun.utils.orca_projects.changed_mlrun_fields(
+            project.get("spec") or {}, None
+        )
+        try:
+            orca_project = projects_client.create_project(
+                project, wait_for_completion=True
+            )
+        except mlrun.errors.MLRunRetryExhaustedError as exc:
+            # The create action failed or timed out (e.g. a follower is down). Orca keeps the
+            # project creating and resumes it, but the MLRun settings are never applied.
+            exc.args = (
+                f"{exc}. MLRun settings ({', '.join(mlrun_fields)}) were not applied. "
+                "Run project.save() once the project is online.",
+            )
+            raise
+
+        # The server forwards the common fields to Orca only if they differ from its row, and
+        # then needs the create's CAS token
+        project = {
+            **project,
+            "status": {
+                **(project.get("status") or {}),
+                "op_id": orca_project.status.op_id,
+            },
+        }
+        try:
+            return self._store_project_in_api(name, project)
+        except Exception as exc:
+            raise mlrun.errors.MLRunProjectPartialSaveError(
+                project_name=name,
+                not_saved_fields=mlrun_fields,
+                cause=exc,
+                created=True,
+                op_id=orca_project.status.op_id,
+                state=orca_project.status.state,
+            ) from exc
 
     def _store_project_in_api(
         self, name: str, project: dict

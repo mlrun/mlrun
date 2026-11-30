@@ -1093,6 +1093,92 @@ class TestStoreProjectMLRunFields(framework.tests.unit.common_fixtures.TestServi
         assert stored.spec.default_function_node_selector == {"zone": "a"}
 
 
+class TestStoreProjectMLRunFieldsWhenOnline(
+    framework.tests.unit.common_fixtures.TestServiceBase
+):
+    """The background task for creates that didn't wait for Orca."""
+
+    @pytest.fixture(autouse=True)
+    def _use_test_session(
+        self, db: sqlalchemy.orm.Session, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("framework.db.session.create_session", lambda: db)
+        monkeypatch.setattr("framework.db.session.close_session", lambda session: None)
+        monkeypatch.setattr(
+            mlrun.mlconf.httpdb.projects,
+            "iguazio_project_states_poll_interval",
+            "0 seconds",
+        )
+
+    @staticmethod
+    def _requested_project() -> mlrun.common.schemas.Project:
+        return mlrun.common.schemas.Project(
+            metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+            spec=mlrun.common.schemas.ProjectSpec(
+                params={"lr": "0.1"}, source="git://repo"
+            ),
+        )
+
+    def test_stores_once_project_is_online(
+        self,
+        db: sqlalchemy.orm.Session,
+        reset_projects_singleton: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        framework.utils.singletons.db.get_db().create_project(
+            db,
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+                status=mlrun.common.schemas.ProjectStatus(
+                    state=mlrun.common.schemas.ProjectState.creating
+                ),
+            ),
+        )
+        store_mlrun_fields = projects_crud.Projects.store_project_mlrun_fields
+        attempts = []
+
+        def come_online_after_first_attempt(self, name, project):
+            attempts.append(name)
+            if len(attempts) == 2:
+                framework.utils.singletons.db.get_db().patch_project(
+                    db,
+                    name,
+                    {"status": {"state": mlrun.common.schemas.ProjectState.online}},
+                )
+            return store_mlrun_fields(self, name, project)
+
+        monkeypatch.setattr(
+            projects_crud.Projects,
+            "store_project_mlrun_fields",
+            come_online_after_first_attempt,
+        )
+
+        projects_crud.Projects().store_project_mlrun_fields_when_online(
+            "proj", self._requested_project()
+        )
+
+        assert len(attempts) == 2
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.spec.params == {"lr": "0.1"}
+        assert stored.spec.source == "git://repo"
+
+    def test_gives_up_when_project_does_not_come_online(
+        self,
+        reset_projects_singleton: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(
+            mlrun.mlconf.httpdb.projects,
+            "iguazio_project_states_poll_timeout",
+            "0 seconds",
+        )
+
+        with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
+            projects_crud.Projects().store_project_mlrun_fields_when_online(
+                "proj", self._requested_project()
+            )
+
+
 def test_prepare_delete_project_absent_project_is_noop(
     reset_projects_singleton: None,
     patched_db_session: unittest.mock.MagicMock,

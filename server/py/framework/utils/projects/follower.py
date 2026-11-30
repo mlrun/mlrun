@@ -153,6 +153,8 @@ class Member(
             )
             created_project = None
             if not is_running_in_background:
+                if self._leader_name == "orca":
+                    self._store_created_project_mlrun_fields(project)
                 # not running in background means long-project creation operation might stale
                 # its db session, so we need to create a new one (ML-5764)
                 created_project = framework.db.session.run_function_with_new_db_session(
@@ -201,6 +203,7 @@ class Member(
             )
             if is_running_in_background:
                 return None, True
+            self._store_created_project_mlrun_fields(project)
             return framework.db.session.run_function_with_new_db_session(
                 self.get_project, name, auth_info
             ), False
@@ -459,6 +462,26 @@ class Member(
         return framework.db.session.run_function_with_new_db_session(
             self.get_project, name, auth_info
         ), False
+
+    @staticmethod
+    def _store_created_project_mlrun_fields(
+        project: mlrun.common.schemas.Project,
+    ) -> None:
+        # Orca's create carries only the common fields, so the MLRun-only fields are stored
+        # locally once the create settled
+        try:
+            services.api.crud.Projects().store_project_mlrun_fields(
+                project.metadata.name, project
+            )
+        except Exception as exc:
+            raise mlrun.errors.MLRunProjectPartialSaveError(
+                project_name=project.metadata.name,
+                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                    project.dict()["spec"], None
+                ),
+                cause=exc,
+                created=True,
+            ) from exc
 
     @framework.utils.helpers.ensure_running_on_chief
     def _start_periodic_followers_sync_trigger(self):

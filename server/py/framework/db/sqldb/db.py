@@ -439,7 +439,6 @@ class SQLDB(DBInterface):
         last_update_time_from: datetime | None = None,
         states: list[str] | None = None,
         specific_uids: list[str] | None = None,
-        last_update_time_to: datetime | None = None,
     ) -> typing.Union[list[str], RunList]:
         """
         List all runs uids in the DB
@@ -451,7 +450,6 @@ class SQLDB(DBInterface):
         :param last_update_time_from: If not `None`, will return only runs updated after this time
         :param states: If not `None`, will return only runs with the given states
         :param specific_uids: If not `None`, will return only runs with the given uids
-        :param last_update_time_to: If not `None`, will return only runs updated before this time
         :return: List of runs uids or RunList
         """
         if only_uids:
@@ -469,11 +467,6 @@ class SQLDB(DBInterface):
         if last_update_time_from is not None:
             query = query.filter(
                 Run.updated >= self._ensure_datetime_obj(last_update_time_from)
-            )
-
-        if last_update_time_to is not None:
-            query = query.filter(
-                Run.updated <= self._ensure_datetime_obj(last_update_time_to)
             )
 
         if requested_logs_modes is not None:
@@ -503,6 +496,29 @@ class SQLDB(DBInterface):
 
         # from each row we expect to get a tuple of (uid,) so we need to extract the uid from the tuple
         return [uid for (uid,) in query.all()]
+
+    def list_runs_state_and_update_time(
+        self,
+        session,
+        project: str,
+        uids: list[str],
+    ) -> dict[str, tuple[str, datetime]]:
+        """
+        Get the state and last update time of the given runs, without loading the run bodies.
+        Only the parent run (iteration 0) is considered, as the state of the iterations of a hyper-param run does
+        not reflect the state of the run itself.
+        :param session: DB session
+        :param project: Project name
+        :param uids: Run uids to look for
+        :return: Mapping of run uid to (state, last update time). Runs that do not exist are not in the mapping.
+                 The last update time is returned as stored, which can be timezone naive (UTC).
+        """
+        query = session.query(Run.uid, Run.state, Run.updated).filter(
+            Run.project == project,
+            Run.iteration == 0,
+            Run.uid.in_(uids),
+        )
+        return {uid: (state, updated) for uid, state, updated in query}
 
     def update_runs_requested_logs(
         self,

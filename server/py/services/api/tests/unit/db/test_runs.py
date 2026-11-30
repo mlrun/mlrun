@@ -426,26 +426,55 @@ class TestRuns(TestDatabaseBase):
         assert run_after.requested_logs is True
         assert run_after.updated == run_updated_time
 
-    def test_list_distinct_runs_uids_last_update_time_to(self):
-        _, _, old_uid, _, _ = self._create_new_run(name="old", uid="old-uid")
-        _, _, recent_uid, _, _ = self._create_new_run(name="recent", uid="recent-uid")
-        now = datetime.now(UTC)
+    def test_list_runs_state_and_update_time(self):
+        project = "some-project"
+        # a hyper-param run: the parent is running while one of its iterations is already completed
+        self._create_new_run(
+            project=project,
+            name="hp-run",
+            uid="hp-uid",
+            iteration=0,
+            state=mlrun.common.runtimes.constants.RunStates.running,
+        )
+        self._create_new_run(
+            project=project,
+            name="hp-run",
+            uid="hp-uid",
+            iteration=1,
+            state=mlrun.common.runtimes.constants.RunStates.completed,
+        )
+        self._create_new_run(
+            project=project,
+            name="done-run",
+            uid="done-uid",
+            state=mlrun.common.runtimes.constants.RunStates.completed,
+        )
+        self._create_new_run(
+            project="other-project",
+            name="other-run",
+            uid="other-uid",
+            state=mlrun.common.runtimes.constants.RunStates.completed,
+        )
+        updated = datetime.now(UTC) - timedelta(hours=5)
         self._db.update_db_object(
             self._db_session,
             framework.db.sqldb.models.Run,
-            filters={"uid": old_uid},
-            updated=now - timedelta(hours=5),
+            filters={"uid": "done-uid"},
+            updated=updated,
         )
 
-        uids = self._db.list_distinct_runs_uids(
-            self._db_session, last_update_time_to=now - timedelta(hours=4)
+        result = self._db.list_runs_state_and_update_time(
+            self._db_session,
+            project,
+            ["hp-uid", "done-uid", "other-uid", "missing-uid"],
         )
-        assert uids == [old_uid]
 
-        uids = self._db.list_distinct_runs_uids(
-            self._db_session, last_update_time_to=now + timedelta(hours=1)
-        )
-        assert sorted(uids) == sorted([old_uid, recent_uid])
+        # only the parent iteration, only the given project, and missing runs are not returned
+        assert set(result) == {"hp-uid", "done-uid"}
+        assert result["hp-uid"][0] == mlrun.common.runtimes.constants.RunStates.running
+        done_state, done_updated = result["done-uid"]
+        assert done_state == mlrun.common.runtimes.constants.RunStates.completed
+        assert abs(done_updated.replace(tzinfo=UTC) - updated) < timedelta(seconds=1)
 
     def test_update_run_success(self):
         project, name, uid, iteration, run = self._create_new_run()

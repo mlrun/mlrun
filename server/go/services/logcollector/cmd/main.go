@@ -48,7 +48,7 @@ func StartServer() error {
 	clusterizationRole := flag.String("clusterization-role", common.GetEnvOrDefaultString("MLRUN_HTTPDB__CLUSTERIZATION__ROLE", "chief"), "The role of the log collector in the cluster (chief, worker)")
 	listRunsChunkSize := flag.Int("list-runs-chunk-size", common.GetEnvOrDefaultInt("MLRUN_LOG_COLLECTOR__LIST_RUNS_CHUNK_SIZE", common.DefaultListRunsChunkSize), "The chunk size for listing runs in progress")
 
-	maxConsecutivePodNotFound := flag.Int("max-consecutive-pod-not-found", common.GetEnvOrDefaultInt("MLRUN_LOG_COLLECTOR__MAX_CONSECUTIVE_POD_NOT_FOUND", 500), "Number of consecutive monitor restarts of a run that find no pods, after which the run is removed from the state (0 disables, default 500)")
+	maxConsecutivePodNotFound := flag.Int("max-consecutive-pod-not-found", common.GetEnvOrDefaultInt("MLRUN_LOG_COLLECTOR__MAX_CONSECUTIVE_POD_NOT_FOUND", 500), "Number of consecutive monitor restarts of a run that find no pods, after which the run is removed from the state. Each restart takes up to 15s, so the default of 500 is about 2 hours (0 disables)")
 
 	// if namespace is not passed, it will be taken from env
 	namespace := flag.String("namespace", "", "The namespace to collect logs from")

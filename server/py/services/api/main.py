@@ -16,7 +16,6 @@ import asyncio
 import collections
 import concurrent.futures
 import datetime
-import re
 import traceback
 import typing
 
@@ -87,9 +86,6 @@ _run_uid_start_log_request_counters: collections.Counter = collections.Counter()
 
 
 class Service(framework.service.Service):
-    # the log collector holds retried runs under "<uid>-attempt-N"
-    _attempt_suffix_regex = re.compile(r"-attempt-\d+$")
-
     def __init__(self):
         super().__init__()
         self._paginated_methods = [
@@ -958,12 +954,31 @@ class Service(framework.service.Service):
                 format_=mlrun.common.formatters.ProjectFormat.name_only,
             )
 
+        log_collector_client = (
+            framework.utils.clients.log_collector.LogCollectorClient()
+        )
         released_runs_count = 0
         for project_name in projects_output.projects:
+            try:
+                logs_run_uids = []
+                async for run_uids in log_collector_client.list_runs_in_progress(
+                    project=project_name
+                ):
+                    logs_run_uids.extend(run_uids)
+            except Exception as exc:
+                # no point in trying the rest of the projects, the log collector is not reachable
+                self._logger.warning(
+                    "Failed listing runs currently being log collected. Skipping releasing runs",
+                    exc=err_to_str(exc),
+                    project=project_name,
+                )
+                break
+
             try:
                 released_runs_count += (
                     await self._release_finished_runs_logs_for_project(
                         project_name=project_name,
+                        logs_run_uids=logs_run_uids,
                         grace_period_seconds=grace_period_seconds,
                         chunk_size=chunk_size,
                     )
@@ -981,91 +996,109 @@ class Service(framework.service.Service):
         )
 
     async def _release_finished_runs_logs_for_project(
-        self, project_name: str, grace_period_seconds: int, chunk_size: int
+        self,
+        project_name: str,
+        logs_run_uids: list[str],
+        grace_period_seconds: int,
+        chunk_size: int,
     ) -> int:
+        """
+        :param logs_run_uids: The runs the log collector holds for the project, as known by the log collector
+        :return: The number of runs released
+        """
+        # retried runs are held by the log collector as "<uid>-attempt-N", while the DB holds the plain uid
+        logs_run_uids_by_uid = collections.defaultdict(list)
+        for logs_run_uid in logs_run_uids:
+            logs_run_uids_by_uid[
+                framework.utils.clients.log_collector.strip_attempt_suffix(logs_run_uid)
+            ].append(logs_run_uid)
+        if not logs_run_uids_by_uid:
+            return 0
+
+        async with framework.db.session.get_db_session_async() as db_session:
+            states_and_update_times = await mlrun.utils.run_in_threadpool(
+                get_db().list_runs_state_and_update_time,
+                db_session,
+                project_name,
+                list(logs_run_uids_by_uid),
+            )
+
+        # the DB holds the update time as naive UTC
+        last_update_time_to = datetime.datetime.now(datetime.UTC) - datetime.timedelta(
+            seconds=grace_period_seconds
+        )
+        finished_states = (
+            mlrun.common.runtimes.constants.RunStates.terminal_states()
+            + [mlrun.common.runtimes.constants.RunStates.unknown]
+        )
+        uids_to_release = []
+        finished_uids = set()
+        for uid in logs_run_uids_by_uid:
+            if uid not in states_and_update_times:
+                uids_to_release.append(uid)
+                continue
+            state, updated = states_and_update_times[uid]
+            if updated is None:
+                continue
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=datetime.UTC)
+            if state in finished_states and updated <= last_update_time_to:
+                uids_to_release.append(uid)
+                finished_uids.add(uid)
+
+        if not uids_to_release:
+            # stop logs request without run uids stops the logs of the entire project
+            return 0
+
+        released_runs_count = 0
         log_collector_client = (
             framework.utils.clients.log_collector.LogCollectorClient()
         )
-        logs_run_uids = []
-        async for run_uids in log_collector_client.list_runs_in_progress(
-            project=project_name
-        ):
-            logs_run_uids.extend(run_uids)
-
-        released_runs_count = 0
         # if we won't chunk the run uids, the grpc message might include many uids which will overflow
         # the max message size.
-        for chunked_logs_run_uids in mlrun.utils.helpers.iterate_list_by_chunks(
-            logs_run_uids, chunk_size
+        for chunked_uids in mlrun.utils.helpers.iterate_list_by_chunks(
+            uids_to_release, chunk_size
         ):
-            # retried runs are collected under "<uid>-attempt-N", while the DB holds the plain uid
-            logs_run_uids_by_uid = collections.defaultdict(list)
-            for logs_run_uid in chunked_logs_run_uids:
-                logs_run_uids_by_uid[
-                    self._attempt_suffix_regex.sub("", logs_run_uid)
-                ].append(logs_run_uid)
-            uids = list(logs_run_uids_by_uid)
-
-            async with framework.db.session.get_db_session_async() as db_session:
-                existing_uids = set(
-                    await mlrun.utils.run_in_threadpool(
-                        get_db().list_distinct_runs_uids,
-                        db_session,
-                        project=project_name,
-                        only_uids=True,
-                        specific_uids=uids,
-                    )
+            try:
+                await log_collector_client.stop_logs(
+                    project_name,
+                    [
+                        logs_run_uid
+                        for uid in chunked_uids
+                        for logs_run_uid in logs_run_uids_by_uid[uid]
+                    ],
                 )
-                finished_uids = set(
-                    await mlrun.utils.run_in_threadpool(
-                        get_db().list_distinct_runs_uids,
-                        db_session,
-                        project=project_name,
-                        only_uids=True,
-                        specific_uids=uids,
-                        states=mlrun.common.runtimes.constants.RunStates.terminal_states()
-                        + [mlrun.common.runtimes.constants.RunStates.unknown],
-                        last_update_time_to=datetime.datetime.now(datetime.UTC)
-                        - datetime.timedelta(seconds=grace_period_seconds),
-                    )
+            except Exception as exc:
+                self._logger.warning(
+                    "Failed stopping logs for runs. Ignoring",
+                    exc=err_to_str(exc),
+                    project=project_name,
+                    run_uids=chunked_uids,
                 )
+                continue
 
-                uids_to_release = [
-                    uid
-                    for uid in uids
-                    if uid in finished_uids or uid not in existing_uids
-                ]
-                if not uids_to_release:
-                    continue
-
+            released_runs_count += len(chunked_uids)
+            uids_to_mark = [uid for uid in chunked_uids if uid in finished_uids]
+            if uids_to_mark:
                 try:
-                    await log_collector_client.stop_logs(
-                        project_name,
-                        [
-                            logs_run_uid
-                            for uid in uids_to_release
-                            for logs_run_uid in logs_run_uids_by_uid[uid]
-                        ],
-                    )
+                    # keep the last update time as is
+                    async with (
+                        framework.db.session.get_db_session_async() as db_session
+                    ):
+                        await mlrun.utils.run_in_threadpool(
+                            get_db().update_runs_requested_logs,
+                            db_session,
+                            uids_to_mark,
+                            requested_logs=True,
+                            update_last_update_time=False,
+                        )
                 except Exception as exc:
                     self._logger.warning(
-                        "Failed stopping logs for runs. Ignoring",
+                        "Failed updating requested logs for runs. Ignoring",
                         exc=err_to_str(exc),
                         project=project_name,
-                        run_uids=uids_to_release,
+                        run_uids=uids_to_mark,
                     )
-                    continue
-
-                # keep the last update time as is
-                if finished_uids:
-                    await mlrun.utils.run_in_threadpool(
-                        get_db().update_runs_requested_logs,
-                        db_session,
-                        list(finished_uids),
-                        requested_logs=True,
-                        update_last_update_time=False,
-                    )
-                released_runs_count += len(uids_to_release)
 
         return released_runs_count
 

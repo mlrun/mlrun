@@ -100,8 +100,16 @@ class DBInterface(ABC):
         last_update_time_from: datetime.datetime | None = None,
         states: list[str] | None = None,
         specific_uids: list[str] | None = None,
-        last_update_time_to: datetime.datetime | None = None,
     ):
+        pass
+
+    @abstractmethod
+    def list_runs_state_and_update_time(
+        self,
+        session,
+        project: str,
+        uids: list[str],
+    ) -> dict[str, tuple[str, datetime.datetime]]:
         pass
 
     @abstractmethod

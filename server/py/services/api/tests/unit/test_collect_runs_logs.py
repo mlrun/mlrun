@@ -749,6 +749,97 @@ class TestCollectRunSLogs:
         assert runs[0].requested_logs is False
 
     @pytest.mark.asyncio
+    async def test_release_finished_runs_logs_hyper_param_run(
+        self,
+        db: sqlalchemy.orm.session.Session,
+        client: fastapi.testclient.TestClient,
+    ):
+        project_name = "some-project"
+        _create_project(db, project_name)
+        states = mlrun.common.runtimes.constants.RunStates
+        # the parent is still running, while one of its iterations finished long ago
+        _create_new_run(
+            db, project_name, uid="hp", name="hp", iteration=0, state=states.running
+        )
+        _create_new_run(
+            db, project_name, uid="hp", name="hp", iteration=1, state=states.completed
+        )
+        _set_runs_updated(db, "hp", datetime.timedelta(hours=5))
+
+        log_collector = _mock_log_collector(["hp"])
+
+        await daemon.service._release_finished_runs_logs()
+
+        assert log_collector._call.call_count == 0
+        runs = framework.utils.singletons.db.get_db().list_runs(
+            db, project=project_name, uid="hp", return_as_run_structs=False
+        )
+        assert all(run.requested_logs is False for run in runs)
+
+    @pytest.mark.asyncio
+    async def test_release_finished_runs_logs_in_chunks(
+        self,
+        db: sqlalchemy.orm.session.Session,
+        client: fastapi.testclient.TestClient,
+    ):
+        project_name = "some-project"
+        _create_project(db, project_name)
+        uids = [f"uid-{i}" for i in range(25)]
+        for uid in uids:
+            _create_new_run(
+                db,
+                project_name,
+                uid=uid,
+                name=uid,
+                state=mlrun.common.runtimes.constants.RunStates.completed,
+            )
+            _set_runs_updated(db, uid, datetime.timedelta(hours=5))
+
+        log_collector = _mock_log_collector(uids)
+
+        await daemon.service._release_finished_runs_logs()
+
+        # a single read of the runs, a stop logs request per chunk
+        assert log_collector._call_stream.call_count == 1
+        chunk_sizes = [
+            len(call.args[1].runUIDs) for call in log_collector._call.call_args_list
+        ]
+        assert chunk_sizes == [10, 10, 5]
+        released_uids = [
+            uid
+            for call in log_collector._call.call_args_list
+            for uid in call.args[1].runUIDs
+        ]
+        assert sorted(released_uids) == sorted(uids)
+        runs = framework.utils.singletons.db.get_db().list_runs(
+            db, project=project_name, return_as_run_structs=False
+        )
+        assert len(runs) == len(uids)
+        assert all(run.requested_logs is True for run in runs)
+
+    @pytest.mark.asyncio
+    async def test_release_finished_runs_logs_log_collector_unreachable(
+        self,
+        db: sqlalchemy.orm.session.Session,
+        client: fastapi.testclient.TestClient,
+    ):
+        for project_name in ["some-project", "other-project"]:
+            _create_project(db, project_name)
+        log_collector = framework.utils.clients.log_collector.LogCollectorClient()
+        log_collector._call = unittest.mock.AsyncMock(
+            return_value=BaseLogCollectorResponse(True, "")
+        )
+        log_collector._call_stream = unittest.mock.MagicMock(
+            side_effect=RuntimeError("log collector is down")
+        )
+
+        await daemon.service._release_finished_runs_logs()
+
+        # gave up on the first failure instead of trying every project
+        assert log_collector._call_stream.call_count == 1
+        assert log_collector._call.call_count == 0
+
+    @pytest.mark.asyncio
     async def test_verify_stop_logs_on_startup(
         self,
         db: sqlalchemy.orm.session.Session,
@@ -1182,3 +1273,39 @@ def _create_new_run(
             db_session, run, uid, iter=iteration, project=project
         )
     return project, name, uid, iteration, run
+
+
+def _create_project(db_session: sqlalchemy.orm.session.Session, name: str):
+    services.api.crud.Projects().create_project(
+        db_session,
+        mlrun.common.schemas.Project(
+            metadata=mlrun.common.schemas.ProjectMetadata(name=name),
+            spec=mlrun.common.schemas.ProjectSpec(),
+        ),
+    )
+
+
+def _set_runs_updated(
+    db_session: sqlalchemy.orm.session.Session, uid: str, age: datetime.timedelta
+):
+    # all the rows of the run, including its iterations
+    db_session.query(framework.db.sqldb.models.Run).filter(
+        framework.db.sqldb.models.Run.uid == uid
+    ).update(
+        {
+            framework.db.sqldb.models.Run.updated: datetime.datetime.now(datetime.UTC)
+            - age
+        }
+    )
+    db_session.commit()
+
+
+def _mock_log_collector(run_uids: list[str]):
+    log_collector = framework.utils.clients.log_collector.LogCollectorClient()
+    log_collector._call = unittest.mock.AsyncMock(
+        return_value=BaseLogCollectorResponse(True, "")
+    )
+    log_collector._call_stream = unittest.mock.MagicMock(
+        return_value=ListRunsResponse(run_uids=run_uids)
+    )
+    return log_collector

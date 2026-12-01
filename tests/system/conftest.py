@@ -263,8 +263,7 @@ def _build_session_summary(
     test_session_info += f"\nRun URL: {run_url}"
     test_session_info += f"\nPath: {','.join(session.config.option.file_or_dir)}"
 
-    # currently do not report passed tests
-    # it spams the slack channel and makes message big enough for API to allow it
+    # skip passed tests, listing them spams the channel and can exceed the message size limit
     not_passed_tests = [
         (item.nodeid, test_report.failed)
         for item, test_report in session.results.items()

@@ -672,4 +672,37 @@ jobs:
         MLRUN_SYSTEM_TESTS_COMPONENT="${{ matrix.test_component }}" \
         MLRUN_SYSTEM_TESTS_BRANCH="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunBranch }}" \
         MLRUN_SYSTEM_TESTS_COMMIT="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunCommit }}" \
+        MLRUN_SYSTEM_TESTS_REPORT_PATH="$GITHUB_WORKSPACE/system-tests-report.json" \
           make test-system
+
+    - name: Configure AWS credentials for SNS
+      # configured after the tests, so the tests don't pick up these credentials
+      id: sns_creds
+      if: ${{ !cancelled() && hashFiles('system-tests-report.json') != '' }}
+      continue-on-error: true
+      uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+      with:
+        role-to-assume: ${{ secrets.SNS_PUBLISHER_ROLE_ARN }}
+        role-session-name: mlrun-system-tests-notify-${{ github.run_id }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Notify Slack via SNS
+      if: ${{ !cancelled() && steps.sns_creds.outcome == 'success' }}
+      continue-on-error: true
+      env:
+        SNS_TOPIC_ARN: ${{ secrets.SNS_TOPIC_ARN }}
+      run: |
+        . venv/bin/activate
+        python -c '
+        import json
+        import os
+
+        import boto3
+
+        with open("system-tests-report.json") as report_file:
+            report = json.load(report_file)
+
+        sns = boto3.client("sns")
+        response = sns.publish(TopicArn=os.environ["SNS_TOPIC_ARN"], **report)
+        print("Published SNS message", response["MessageId"])
+        '

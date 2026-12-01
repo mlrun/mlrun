@@ -1173,10 +1173,26 @@ class TestStoreProjectMLRunFieldsWhenOnline(
             "0 seconds",
         )
 
+        warning = unittest.mock.Mock()
+        monkeypatch.setattr(projects_crud.logger, "warning", warning)
+
         with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
             projects_crud.Projects().store_project_mlrun_fields_when_online(
                 "proj", self._requested_project()
             )
+
+        # the retry helper logs its own timeout warning first
+        assert warning.call_args.args == (
+            "Created project didn't come online in time, so its MLRun-specific fields "
+            "were NOT saved. Orca's reconciliation may still bring the project online. "
+            "Once it is online, run project.save() to save these fields",
+        )
+        assert warning.call_args.kwargs["project"] == "proj"
+        assert warning.call_args.kwargs["not_saved_fields"] == [
+            "model_monitoring",
+            "params",
+            "source",
+        ]
 
 
 def test_prepare_delete_project_absent_project_is_noop(

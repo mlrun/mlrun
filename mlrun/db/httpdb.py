@@ -3635,8 +3635,8 @@ class HTTPRunDB(RunDBInterface):
         project is stored in MLRun, which applies the MLRun-only fields (params, source, node
         selector, ...).
 
-        :raises mlrun.errors.MLRunProjectPartialSaveError: The project was created in Orca but
-            storing it in MLRun failed.
+        :raises mlrun.errors.MLRunProjectPartialSaveError: Orca accepted the project, but its
+            create didn't complete in time or storing it in MLRun failed.
         """
         projects_client = self._resolve_projects_client()
         project = self._project_as_dict(project)
@@ -3671,11 +3671,12 @@ class HTTPRunDB(RunDBInterface):
         except mlrun.errors.MLRunRetryExhaustedError as exc:
             # The create action failed or timed out (e.g. a follower is down). Orca keeps the
             # project creating and resumes it, but the MLRun settings are never applied.
-            exc.args = (
-                f"{exc}. MLRun settings ({', '.join(mlrun_fields)}) were not applied. "
-                "Run project.save() once the project is online.",
-            )
-            raise
+            raise mlrun.errors.MLRunProjectPartialSaveError(
+                project_name=name,
+                not_saved_fields=mlrun_fields,
+                cause=exc,
+                created=True,
+            ) from exc
 
         # The server forwards the common fields to Orca only if they differ from its row, and
         # then needs the create's CAS token

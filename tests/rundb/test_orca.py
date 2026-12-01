@@ -1104,24 +1104,43 @@ class TestHTTPRunDBOrcaProjectUpdate:
                 db.create_project(_stored_project_dict(None, params={"lr": "0.1"}))
 
         assert str(exc.value) == (
-            "Project 'p1' was created, but MLRun settings (model_monitoring, params) were "
-            "not applied: db down. Run project.save() once the project is online."
+            "Project 'p1' was accepted by Orca, but its MLRun-specific fields "
+            "(model_monitoring, params) were NOT saved: db down. If the project isn't online "
+            "yet, Orca's reconciliation may still create it. To save these fields, wait until "
+            "mlrun.get_run_db().get_project('p1').status.state == 'online', then run "
+            "project.save()."
         )
         assert exc.value.op_id == "op-a"
 
-    def test_create_orca_failure_adds_save_hint_and_skips_mlrun(self, db):
-        cause = mlrun.utils.orca_projects.OrcaActionFailedError("nuclio is down")
+    @pytest.mark.parametrize("action_failed", [True, False], ids=["failed", "timeout"])
+    def test_create_orca_not_completed_raises_partial_save_and_skips_mlrun(
+        self, db, action_failed: bool
+    ):
         error = mlrun.errors.MLRunRetryExhaustedError("create failed")
-        error.__cause__ = cause
+        if action_failed:
+            error.__cause__ = mlrun.utils.orca_projects.OrcaActionFailedError(
+                "nuclio is down"
+            )
         db._projects_client.create_project.side_effect = error
         with self._mock_api(db, None) as mock_api_call:
-            with pytest.raises(mlrun.errors.MLRunRetryExhaustedError) as exc:
+            with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
                 db.create_project(_stored_project_dict(None, params={"lr": "0.1"}))
 
-        assert str(exc.value) == (
-            "create failed. MLRun settings (model_monitoring, params) were not applied. "
-            "Run project.save() once the project is online."
+        cause = (
+            "create failed, caused by: nuclio is down"
+            if action_failed
+            else "create failed"
         )
-        # still recognisable as a failed Orca action
-        assert mlrun.utils.orca_client.is_action_failed(exc.value)
+        assert str(exc.value) == (
+            "Project 'p1' was accepted by Orca, but its MLRun-specific fields "
+            f"(model_monitoring, params) were NOT saved: {cause}. If the project isn't "
+            "online yet, Orca's reconciliation may still create it. To save these fields, "
+            "wait until mlrun.get_run_db().get_project('p1').status.state == 'online', then "
+            "run project.save()."
+        )
+        # the original error stays chained, still recognisable as a failed Orca action
+        assert exc.value.__cause__ is error
+        assert mlrun.utils.orca_client.is_action_failed(error) is action_failed
+        # no CAS token to take, the create hasn't completed
+        assert exc.value.op_id is None
         assert not self._calls(mock_api_call, "PUT")

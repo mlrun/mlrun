@@ -15,6 +15,7 @@
 import datetime
 import threading
 import traceback
+import typing
 
 import humanfriendly
 import mergedeep
@@ -148,8 +149,12 @@ class Member(
             services.api.crud.Projects().create_project(db_session, project)
             return project, False
         else:
-            is_running_in_background = self._leader_client.create_project(
-                auth_info.session, project, auth_info, wait_for_completion
+            is_running_in_background = self._create_in_leader(
+                project,
+                wait_for_completion,
+                lambda: self._leader_client.create_project(
+                    auth_info.session, project, auth_info, wait_for_completion
+                ),
             )
             created_project = None
             if not is_running_in_background:
@@ -194,12 +199,16 @@ class Member(
                 )
             # MLRun's own prepare-create may have written the project locally while Orca still
             # holds it creating, so the local DB can't tell create from update - Orca decides.
-            is_running_in_background = self._leader_client.store_project(
-                session=auth_info.session,
-                name=name,
-                project=project,
-                auth_info=auth_info,
-                wait_for_completion=wait_for_completion,
+            is_running_in_background = self._create_in_leader(
+                project,
+                wait_for_completion,
+                lambda: self._leader_client.store_project(
+                    session=auth_info.session,
+                    name=name,
+                    project=project,
+                    auth_info=auth_info,
+                    wait_for_completion=wait_for_completion,
+                ),
             )
             if is_running_in_background:
                 return None, True
@@ -463,8 +472,32 @@ class Member(
             self.get_project, name, auth_info
         ), False
 
-    @staticmethod
+    def _create_in_leader(
+        self,
+        project: mlrun.common.schemas.Project,
+        wait_for_completion: bool,
+        create: typing.Callable[[], bool],
+    ) -> bool:
+        # With Orca, a create the caller waited for but that didn't complete (timed out, or the
+        # action failed and Orca keeps the project creating) never stores the MLRun-only fields,
+        # so the caller gets an error saying so rather than an empty "still running" answer
+        if self._leader_name != "orca":
+            return create()
+        try:
+            is_running_in_background = create()
+        except mlrun.errors.MLRunRetryExhaustedError as exc:
+            raise self._created_project_partial_save_error(project, exc) from exc
+        if is_running_in_background and wait_for_completion:
+            raise self._created_project_partial_save_error(
+                project,
+                mlrun.errors.MLRunRuntimeError(
+                    "Orca's create action failed and the project is still creating"
+                ),
+            )
+        return is_running_in_background
+
     def _store_created_project_mlrun_fields(
+        self,
         project: mlrun.common.schemas.Project,
     ) -> None:
         # Orca's create carries only the common fields, so the MLRun-only fields are stored
@@ -474,14 +507,20 @@ class Member(
                 project.metadata.name, project
             )
         except Exception as exc:
-            raise mlrun.errors.MLRunProjectPartialSaveError(
-                project_name=project.metadata.name,
-                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
-                    project.dict()["spec"], None
-                ),
-                cause=exc,
-                created=True,
-            ) from exc
+            raise self._created_project_partial_save_error(project, exc) from exc
+
+    @staticmethod
+    def _created_project_partial_save_error(
+        project: mlrun.common.schemas.Project, cause: Exception
+    ) -> mlrun.errors.MLRunProjectPartialSaveError:
+        return mlrun.errors.MLRunProjectPartialSaveError(
+            project_name=project.metadata.name,
+            not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                project.dict()["spec"], None
+            ),
+            cause=cause,
+            created=True,
+        )
 
     @framework.utils.helpers.ensure_running_on_chief
     def _start_periodic_followers_sync_trigger(self):

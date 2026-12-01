@@ -1510,10 +1510,11 @@ class Projects(
             )
         except mlrun.errors.MLRunRetryExhaustedError as exc:
             logger.warning(
-                "Failed storing the MLRun settings of a created project, "
-                "project.save() applies them",
+                "Created project didn't come online in time, so its MLRun-specific fields "
+                "were NOT saved. Orca's reconciliation may still bring the project online. "
+                "Once it is online, run project.save() to save these fields",
                 project=name,
-                fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
                     project.dict()["spec"], None
                 ),
                 exc=mlrun.errors.err_to_str(exc),

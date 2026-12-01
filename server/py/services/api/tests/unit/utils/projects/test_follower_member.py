@@ -272,8 +272,13 @@ def test_store_project_orca_leader_delegates_to_leader_store(
         services.api.crud.Projects, "store_project_mlrun_fields", local_write
     )
 
+    # a create the caller waited for that didn't complete raises, see
+    # test_orca_leader_create_waited_for_but_not_completed_raises
     stored_project, running_in_background = projects_follower.store_project(
-        db, project.metadata.name, project
+        db,
+        project.metadata.name,
+        project,
+        wait_for_completion=not is_running_in_background,
     )
 
     assert running_in_background is is_running_in_background
@@ -577,9 +582,79 @@ def test_create_project_orca_leader_local_write_failure(
         projects_follower.create_project(db, project)
 
     assert str(exc.value) == (
-        "Project 'project-name' was created, but MLRun settings (model_monitoring, params) "
-        "were not applied: busy. Run project.save() once the project is online."
+        "Project 'project-name' was accepted by Orca, but its MLRun-specific fields "
+        "(model_monitoring, params) were NOT saved: busy. If the project isn't online yet, "
+        "Orca's reconciliation may still create it. To save these fields, wait until "
+        "mlrun.get_run_db().get_project('project-name').status.state == 'online', then run "
+        "project.save()."
     )
+
+
+@pytest.mark.parametrize("method", ["create_project", "store_project"])
+@pytest.mark.parametrize(
+    "leader_result",
+    [
+        # the create action failed, Orca keeps the project creating
+        True,
+        # waiting for the create timed out
+        mlrun.errors.MLRunRetryExhaustedError("deadline exceeded"),
+    ],
+    ids=["action-failed", "timeout"],
+)
+def test_orca_leader_create_waited_for_but_not_completed_raises(
+    db: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    leader_result: bool | Exception,
+):
+    leader_client = _mock_orca_leader(projects_follower)
+    leader_call = getattr(leader_client, method)
+    if isinstance(leader_result, Exception):
+        leader_call.side_effect = leader_result
+    else:
+        leader_call.return_value = leader_result
+    local_write = unittest.mock.Mock()
+    monkeypatch.setattr(
+        services.api.crud.Projects, "store_project_mlrun_fields", local_write
+    )
+    project = _generate_project()
+    project.spec.params = {"lr": "0.1"}
+    args = (
+        (db, project) if method == "create_project" else (db, "project-name", project)
+    )
+
+    with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
+        getattr(projects_follower, method)(*args, wait_for_completion=True)
+
+    message = str(exc.value)
+    assert "MLRun-specific fields (model_monitoring, params) were NOT saved" in message
+    assert "Orca's reconciliation may still create it" in message
+    assert (
+        "mlrun.get_run_db().get_project('project-name').status.state == 'online', then "
+        "run project.save()" in message
+    )
+    if isinstance(leader_result, Exception):
+        assert exc.value.__cause__ is leader_result
+    local_write.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["create_project", "store_project"])
+def test_orca_leader_create_not_waited_for_runs_in_background(
+    db: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    method: str,
+):
+    leader_client = _mock_orca_leader(projects_follower)
+    getattr(leader_client, method).return_value = True
+    project = _generate_project()
+    args = (
+        (db, project) if method == "create_project" else (db, "project-name", project)
+    )
+
+    result = getattr(projects_follower, method)(*args, wait_for_completion=False)
+
+    assert result == (None, True)
 
 
 @pytest.mark.parametrize("field", ["source", "description", "owner"])

@@ -563,8 +563,6 @@ jobs:
       image: gcr.io/iguazio/python:3.11
     # let's not run this on every fork, change to your fork when developing
     if: github.repository == 'mlrun/mlrun' || github.event_name == 'workflow_dispatch'
-    env:
-      SYSTEM_TESTS_REPORT_PATH: /tmp/system-tests-report.json
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -674,45 +672,37 @@ jobs:
         MLRUN_SYSTEM_TESTS_COMPONENT="${{ matrix.test_component }}" \
         MLRUN_SYSTEM_TESTS_BRANCH="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunBranch }}" \
         MLRUN_SYSTEM_TESTS_COMMIT="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunCommit }}" \
-        MLRUN_SYSTEM_TESTS_REPORT_PATH="${{ env.SYSTEM_TESTS_REPORT_PATH }}" \
+        MLRUN_SYSTEM_TESTS_REPORT_PATH="$GITHUB_WORKSPACE/system-tests-report.json" \
           make test-system
 
-    # credentials are configured only after the tests, so they never reach the test process
-    - name: Configure AWS credentials (SNS publisher)
-      id: sns-credentials
-      if: ${{ !cancelled() }}
+    - name: Configure AWS credentials for SNS
+      # configured after the tests, so the tests don't pick up these credentials
+      id: sns_creds
+      if: ${{ !cancelled() && hashFiles('system-tests-report.json') != '' }}
       continue-on-error: true
       uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
       with:
         role-to-assume: ${{ secrets.SNS_PUBLISHER_ROLE_ARN }}
-        aws-region: ${{ env.AWS_REGION }}
         role-session-name: mlrun-system-tests-notify-${{ github.run_id }}
+        aws-region: ${{ env.AWS_REGION }}
 
     - name: Notify Slack via SNS
-      if: ${{ !cancelled() && steps.sns-credentials.outcome == 'success' }}
+      if: ${{ !cancelled() && steps.sns_creds.outcome == 'success' }}
       continue-on-error: true
       env:
         SNS_TOPIC_ARN: ${{ secrets.SNS_TOPIC_ARN }}
       run: |
-        if [ ! -f "$SYSTEM_TESTS_REPORT_PATH" ]; then
-          echo "No system tests report at $SYSTEM_TESTS_REPORT_PATH, skipping SNS notification"
-          exit 0
-        fi
-
         . venv/bin/activate
-        python - <<'EOF'
+        python -c '
         import json
         import os
 
         import boto3
 
-        with open(os.environ["SYSTEM_TESTS_REPORT_PATH"]) as report_file:
+        with open("system-tests-report.json") as report_file:
             report = json.load(report_file)
 
-        response = boto3.client("sns").publish(
-            TopicArn=os.environ["SNS_TOPIC_ARN"],
-            Subject=report["subject"],
-            Message=report["message"],
-        )
-        print(f"Published SNS message {response['MessageId']}")
-        EOF
+        sns = boto3.client("sns")
+        response = sns.publish(TopicArn=os.environ["SNS_TOPIC_ARN"], **report)
+        print("Published SNS message", response["MessageId"])
+        '

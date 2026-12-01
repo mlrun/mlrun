@@ -108,15 +108,15 @@ def pytest_runtest_makereport(item: Function, call: CallInfo) -> TestReport:
 
 @dataclasses.dataclass
 class SessionSummary:
-    branch: str
+    title: str
+    session_info: str
     component: str
+    branch: str
     succeeded: bool
     total_executed_tests: int
     total_failed_tests: int
-    headline: str
-    info: str
-    # (node id, failed) for up to 10 tests that did not pass
-    not_passed: list[tuple[str, bool]]
+    # node id and whether the test failed, for up to 10 tests that did not pass
+    not_passed_tests: list[tuple[str, bool]]
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
@@ -125,17 +125,92 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
     if not slack_url and not report_path:
         return
 
-    summary = build_session_summary(session, exitstatus)
+    summary = _build_session_summary(session=session, exitstatus=exitstatus)
 
-    # written before posting to slack, so a webhook failure does not drop it
+    # write the report first, so a slack failure doesn't prevent it
     if report_path:
-        write_session_report(summary, report_path)
+        write_session_report(summary=summary, report_path=report_path)
 
     if slack_url:
-        post_report_session_finish_to_slack(summary, slack_url)
+        post_report_session_finish_to_slack(
+            summary=summary,
+            slack_webhook_url=slack_url,
+        )
 
 
-def build_session_summary(
+def post_report_session_finish_to_slack(
+    summary: SessionSummary, slack_webhook_url: str
+):
+    text = f"*{summary.title}*\n{summary.session_info}"
+    data = {"text": text, "attachments": []}
+    for node_id, test_failed in summary.not_passed_tests:
+        data["attachments"].append(
+            {
+                "color": "danger" if test_failed else "good",
+                "fields": [
+                    {
+                        "value": f"{node_id} - {'Failed' if test_failed else 'Passed'}",
+                        "short": False,
+                    }
+                ],
+            }
+        )
+
+    res = requests.post(slack_webhook_url, json=data)
+    res.raise_for_status()
+
+
+def write_session_report(summary: SessionSummary, report_path: str):
+    if summary.succeeded:
+        result = f"passed ({summary.total_executed_tests} tests)"
+    else:
+        result = (
+            f"failed ({summary.total_failed_tests} of {summary.total_executed_tests})"
+        )
+
+    subject = f"System tests {summary.component}"
+    if summary.branch:
+        subject += f" [{summary.branch}]"
+    subject += f": {result}"
+
+    message = f"{summary.title}\n{summary.session_info}"
+    if summary.not_passed_tests:
+        message += "\n\nTests that did not pass:"
+    for node_id, test_failed in summary.not_passed_tests:
+        message += f"\n{node_id} - {'Failed' if test_failed else 'Passed'}"
+
+    # keys are sns publish arguments, SNS subject is limited to 100 characters
+    report = {"Subject": subject[:100], "Message": message}
+    with open(report_path, "w") as report_file:
+        json.dump(report, report_file)
+
+
+def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
+    if not report.failed:
+        return
+
+    if not slack_webhook_url:
+        return
+
+    data = {
+        "text": f"Test `{report.head_line}` has failed.",
+        "attachments": [
+            {
+                "color": "danger",
+                "fields": [
+                    {
+                        "value": f"```{report.longreprtext[-1000:]}```",
+                        "short": False,
+                    },
+                ],
+            },
+        ],
+    }
+    res = requests.post(slack_webhook_url, json=data)
+    res.raise_for_status()
+
+
+def _build_session_summary(
     session: pytest.Session, exitstatus: ExitCode
 ) -> SessionSummary:
     reporter: TerminalReporter = session.config.pluginmanager.get_plugin(
@@ -190,91 +265,19 @@ def build_session_summary(
 
     # currently do not report passed tests
     # it spams the slack channel and makes message big enough for API to allow it
-    not_passed = [
+    not_passed_tests = [
         (item.nodeid, test_report.failed)
         for item, test_report in session.results.items()
         if not test_report.passed
     ]
 
     return SessionSummary(
-        branch=mlrun_current_branch,
+        title=text,
+        session_info=test_session_info,
         component=mlrun_system_tests_component or "mlrun",
+        branch=mlrun_current_branch,
         succeeded=exitstatus == ExitCode.OK,
         total_executed_tests=total_executed_tests,
         total_failed_tests=total_failed_tests,
-        headline=text,
-        info=test_session_info,
-        not_passed=not_passed[:10],
+        not_passed_tests=not_passed_tests[:10],
     )
-
-
-def post_report_session_finish_to_slack(
-    summary: SessionSummary, slack_webhook_url: str
-):
-    data = {"text": f"*{summary.headline}*\n{summary.info}", "attachments": []}
-    for node_id, test_failed in summary.not_passed:
-        data["attachments"].append(
-            {
-                "color": "danger" if test_failed else "good",
-                "fields": [
-                    {
-                        "value": f"{node_id} - {'Failed' if test_failed else 'Passed'}",
-                        "short": False,
-                    }
-                ],
-            }
-        )
-
-    res = requests.post(slack_webhook_url, json=data)
-    res.raise_for_status()
-
-
-def write_session_report(summary: SessionSummary, report_path: str):
-    """Write the session summary as an email-friendly subject and message."""
-    if summary.succeeded:
-        result = f"passed ({summary.total_executed_tests} tests)"
-    else:
-        result = (
-            f"failed ({summary.total_failed_tests} of {summary.total_executed_tests})"
-        )
-
-    subject = f"System tests {summary.component}"
-    if summary.branch:
-        subject += f" [{summary.branch}]"
-    subject += f": {result}"
-
-    message = f"{summary.headline}\n{summary.info}"
-    if summary.not_passed:
-        message += "\n\nTests that did not pass:"
-        for node_id, test_failed in summary.not_passed:
-            message += f"\n- {node_id} - {'Failed' if test_failed else 'Passed'}"
-
-    # SNS subjects are limited to 100 characters with no line breaks
-    report = {"subject": subject.replace("\n", " ")[:100], "message": message}
-    with open(report_path, "w") as report_file:
-        json.dump(report, report_file)
-
-
-def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
-    if not report.failed:
-        return
-
-    if not slack_webhook_url:
-        return
-
-    data = {
-        "text": f"Test `{report.head_line}` has failed.",
-        "attachments": [
-            {
-                "color": "danger",
-                "fields": [
-                    {
-                        "value": f"```{report.longreprtext[-1000:]}```",
-                        "short": False,
-                    },
-                ],
-            },
-        ],
-    }
-    res = requests.post(slack_webhook_url, json=data)
-    res.raise_for_status()

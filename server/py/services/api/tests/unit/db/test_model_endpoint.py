@@ -74,6 +74,42 @@ class TestModelEndpoint(TestDatabaseBase):
             uid=uid,
         )
 
+    def test_latest_link_survives_versioned_function_store(self) -> None:
+        """A versioned store of the function (e.g. a Nuclio deployment becoming ready) moves
+        the "latest" tag to a new record, and endpoints linked to the previous record must follow it."""
+        self._store_function()
+        model_endpoint = mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "model-endpoint-1", "project": "project-1"},
+            spec={"function_name": "function-1", "function_tag": "latest"},
+            status={"monitoring_mode": "enabled"},
+        )
+        uid = self._db.store_model_endpoint(self._db_session, model_endpoint)
+
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        hash_key = self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            "function-1",
+            "project-1",
+            "latest",
+            versioned=True,
+        )
+
+        model_endpoint_from_db = self._db.get_model_endpoint(
+            self._db_session,
+            name="model-endpoint-1",
+            project="project-1",
+            function_name="function-1",
+            function_tag="latest",
+        )
+        assert model_endpoint_from_db.metadata.uid == uid
+        assert model_endpoint_from_db.spec.function_tag == "latest"
+        assert model_endpoint_from_db.spec.function_uri == (
+            f"project-1/function-1@{hash_key}"
+        )
+
     def test_sanity(self) -> None:
         uids = []
         # store artifact

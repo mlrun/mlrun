@@ -2572,8 +2572,34 @@ class SQLDB(DBInterface):
         # flush the function and let tag_objects_v2 commit it together with its
         # tag, so a concurrent reader never sees it without its "latest" tag
         self._flush(session, [fn])
+        if versioned:
+            self._move_model_endpoints_to_versioned_function(
+                session, fn, name, project, tag
+            )
         self.tag_objects_v2(session, [fn], project, tag)
         return hash_key
+
+    def _move_model_endpoints_to_versioned_function(
+        self, session, versioned_fn: Function, name: str, project: str, tag: str
+    ) -> None:
+        """
+        Model endpoints link to a function record by id. Endpoints created while the function was
+        unversioned (e.g. at deploy start) link to its unversioned record, and storing a versioned
+        record moves the tag away from it, which would leave them without that tag. Re-link them
+        to the versioned record that now holds the tag.
+        """
+        unversioned_fn = self._get_class_instance_by_uid(
+            session,
+            Function,
+            name,
+            project,
+            f"{unversioned_tagged_object_uid_prefix}{tag}",
+        )
+        if not unversioned_fn or unversioned_fn.id == versioned_fn.id:
+            return
+        self._query(session, ModelEndpoint, function_id=unversioned_fn.id).update(
+            {ModelEndpoint.function_id: versioned_fn.id}
+        )
 
     def list_functions(
         self,

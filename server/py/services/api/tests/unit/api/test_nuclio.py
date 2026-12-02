@@ -31,6 +31,7 @@ from mlrun.common.types import AuthenticationMode
 
 import framework.utils.clients.async_nuclio
 import framework.utils.clients.iguazio.v3
+import framework.utils.singletons.db
 import services.api.crud
 import services.api.crud.runtimes.nuclio.function
 import services.api.tests.unit.api.utils
@@ -671,3 +672,35 @@ def test_deploy_status_keeps_application_entrypoint_command(
     )
     assert latest["status"]["state"] == "ready"
     assert latest["spec"]["command"] == "app.py"
+
+
+def test_deploy_status_ready_keeps_model_endpoint_latest_link(
+    db: sqlalchemy.orm.Session,
+    client: fastapi.testclient.TestClient,
+):
+    """An endpoint created while the function is deploying stays reachable by the function's
+    "latest" tag after the deployment becomes ready and the versioned function takes the tag."""
+    services.api.tests.unit.api.utils.create_project(client, PROJECT)
+    func_name = _store_nuclio_function(db, "serving")
+    framework.utils.singletons.db.get_db().store_model_endpoint(
+        db,
+        mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "endpoint", "project": PROJECT},
+            spec={"function_name": func_name, "function_tag": "latest"},
+            status={"monitoring_mode": "enabled"},
+        ),
+    )
+
+    response = _get_nuclio_deploy_status(
+        client, func_name, nuclio_status={"internalInvocationUrls": ["int.svc:8080"]}
+    )
+    assert response.status_code == HTTPStatus.OK.value
+
+    endpoint = framework.utils.singletons.db.get_db().get_model_endpoint(
+        db,
+        project=PROJECT,
+        name="endpoint",
+        function_name=func_name,
+        function_tag="latest",
+    )
+    assert endpoint.spec.function_tag == "latest"

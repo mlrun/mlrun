@@ -74,6 +74,143 @@ class TestModelEndpoint(TestDatabaseBase):
             uid=uid,
         )
 
+    def test_latest_link_survives_versioned_function_store(self) -> None:
+        """A versioned store of the function (e.g. a Nuclio deployment becoming ready) moves
+        the "latest" tag to a new record, and endpoints linked to the previous record must follow it."""
+        self._store_function()
+        model_endpoint = mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "model-endpoint-1", "project": "project-1"},
+            spec={"function_name": "function-1", "function_tag": "latest"},
+            status={"monitoring_mode": "enabled"},
+        )
+        uid = self._db.store_model_endpoint(self._db_session, model_endpoint)
+
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        hash_key = self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            "function-1",
+            "project-1",
+            "latest",
+            versioned=True,
+        )
+
+        model_endpoint_from_db = self._db.get_model_endpoint(
+            self._db_session,
+            name="model-endpoint-1",
+            project="project-1",
+            function_name="function-1",
+            function_tag="latest",
+        )
+        assert model_endpoint_from_db.metadata.uid == uid
+        assert model_endpoint_from_db.spec.function_tag == "latest"
+        assert model_endpoint_from_db.spec.function_uri == (
+            f"project-1/function-1@{hash_key}"
+        )
+
+    def test_latest_link_survives_redeploy(self) -> None:
+        """A second deployment first stores the function unversioned again and then versioned with a
+        new hash, so the "latest" tag moves twice, and the endpoints must follow it both times."""
+        self._store_function()
+        model_endpoint = mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "model-endpoint-1", "project": "project-1"},
+            spec={"function_name": "function-1", "function_tag": "latest"},
+            status={"monitoring_mode": "enabled"},
+        )
+        uid = self._db.store_model_endpoint(self._db_session, model_endpoint)
+
+        def store_versioned(description: str) -> str:
+            function = self._generate_function(
+                function_name="function-1", project="project-1"
+            )
+            function.spec.description = description
+            return self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                "latest",
+                versioned=True,
+            )
+
+        def get_endpoint():
+            return self._db.get_model_endpoint(
+                self._db_session,
+                name="model-endpoint-1",
+                project="project-1",
+                function_name="function-1",
+                function_tag="latest",
+            )
+
+        first_hash_key = store_versioned("first deploy")
+        assert (
+            get_endpoint().spec.function_uri == f"project-1/function-1@{first_hash_key}"
+        )
+
+        # second deployment: starts with an unversioned store, which takes the tag back
+        self._store_function()
+        assert get_endpoint().metadata.uid == uid
+
+        second_hash_key = store_versioned("second deploy")
+        assert second_hash_key != first_hash_key
+        model_endpoint_from_db = get_endpoint()
+        assert model_endpoint_from_db.metadata.uid == uid
+        assert model_endpoint_from_db.spec.function_tag == "latest"
+        assert model_endpoint_from_db.spec.function_uri == (
+            f"project-1/function-1@{second_hash_key}"
+        )
+
+    def test_custom_tag_link_survives_versioned_function_store(self) -> None:
+        """Endpoints follow a custom function tag the same way as "latest", and moving one tag
+        leaves the endpoints created under another tag of the same function untouched."""
+        self._store_function(tag="v1")
+        self._store_function()
+        for endpoint_name, function_tag in (
+            ("endpoint-v1", "v1"),
+            ("endpoint-latest", "latest"),
+        ):
+            self._db.store_model_endpoint(
+                self._db_session,
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": endpoint_name, "project": "project-1"},
+                    spec={"function_name": "function-1", "function_tag": function_tag},
+                    status={"monitoring_mode": "enabled"},
+                ),
+            )
+
+        function = self._generate_function(
+            function_name="function-1", project="project-1", tag="v1"
+        )
+        hash_key = self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            "function-1",
+            "project-1",
+            "v1",
+            versioned=True,
+        )
+
+        endpoint_v1 = self._db.get_model_endpoint(
+            self._db_session,
+            name="endpoint-v1",
+            project="project-1",
+            function_name="function-1",
+            function_tag="v1",
+        )
+        assert endpoint_v1.spec.function_uri == f"project-1/function-1@{hash_key}"
+        endpoint_latest = self._db.get_model_endpoint(
+            self._db_session,
+            name="endpoint-latest",
+            project="project-1",
+            function_name="function-1",
+            function_tag="latest",
+        )
+        assert endpoint_latest.spec.function_uri == (
+            "project-1/function-1@unversioned-latest"
+        )
+
     def test_sanity(self) -> None:
         uids = []
         # store artifact

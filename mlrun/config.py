@@ -27,6 +27,7 @@ import copy
 import dataclasses
 import json
 import os
+import re
 import typing
 import warnings
 from collections.abc import Mapping
@@ -41,6 +42,7 @@ import yaml
 from deprecated import deprecated
 
 import mlrun.common.constants
+import mlrun.common.helpers
 import mlrun.common.schemas
 import mlrun.common.types
 import mlrun.errors
@@ -1148,7 +1150,7 @@ class Config:
 
     def __repr__(self):
         name = self.__class__.__name__
-        return f"{name}({self._cfg!r})"
+        return f"{name}({_redact_config(self._cfg)!r})"
 
     def __iter__(self):
         if isinstance(self._cfg, Mapping):
@@ -1195,8 +1197,16 @@ class Config:
                             f"Warning, failed to set config key {key}={value}, {mlrun.errors.err_to_str(exc)}"
                         )
 
-    def dump_yaml(self, stream=None):
-        return yaml.dump(self._cfg, stream, default_flow_style=False)
+    def dump_yaml(self, stream=None, *, redact: bool = True) -> str | None:
+        """
+        Dump the config as YAML.
+
+        :param stream:  Optional stream to write to. When omitted the YAML string is returned.
+        :param redact:  Mask values of sensitive keys and passwords embedded in URLs.
+        :return:        The YAML string, or None when written to ``stream``.
+        """
+        cfg = _redact_config(self._cfg) if redact else self._cfg
+        return yaml.dump(cfg, stream, default_flow_style=False)
 
     @classmethod
     def from_dict(cls, dict_):
@@ -2118,6 +2128,74 @@ def _set_nested_key(data: dict, path: list[str], value) -> None:
     for name in parents:
         data = data.setdefault(name, {})
     data[leaf] = value
+
+
+_REDACTED = "***"
+_SENSITIVE_KEY_REGEX = re.compile(
+    r"(?:^|_)(?:password|passwd|pwd|token|secret|access_key|api_key|secret_key|private_key|credentials?|authorization)$",
+    re.IGNORECASE,
+)
+# keys that match the pattern above but hold names or non-secret settings
+_NON_SENSITIVE_KEYS = frozenset(
+    {"auth_with_oauth_token", "docker_registry_secret", "pip_ca_secret_key"}
+)
+_SENSITIVE_QUERY_PARAM_REGEX = re.compile(
+    r"([?&;](?:password|passwd|pwd|token|secret|access_key|api_key)=)[^&;\s]*",
+    re.IGNORECASE,
+)
+
+
+def _redact_config(value: typing.Any, key: str = "") -> typing.Any:
+    """
+    Return a copy of ``value`` with sensitive values masked: non-empty values under sensitive key names,
+    passwords in URL user info and sensitive URL query parameters.
+
+    :param value: The config value (nested mappings and lists are handled recursively).
+    :param key:   The name of the key holding ``value``.
+    :return:      The masked copy.
+    """
+    # Empty values and booleans are never redacted. Any other value, whatever its type, is redacted
+    # when the key it is stored under looks sensitive.
+    if (
+        value
+        and not isinstance(value, bool)
+        and key.lower() not in _NON_SENSITIVE_KEYS
+        and _SENSITIVE_KEY_REGEX.search(key)
+    ):
+        return _REDACTED
+
+    if isinstance(value, Mapping):
+        return {
+            child_key: _redact_config(child_value, key=str(child_key))
+            for child_key, child_value in value.items()
+        }
+
+    if isinstance(value, list):
+        return [_redact_config(item) for item in value]
+
+    if isinstance(value, tuple):
+        return tuple(_redact_config(item) for item in value)
+
+    if isinstance(value, str):
+        redacted = _redact_url_secrets(value)
+        # Return the original object when nothing was redacted. Redacting builds a new plain str, which would
+        # turn str subclasses (e.g. str-based enums) into plain strings and change how they are dumped.
+        return value if redacted == value else redacted
+
+    return value
+
+
+def _redact_url_secrets(value: str) -> str:
+    """
+    Mask the password of a ``scheme://user:password@location`` string and the values of sensitive query parameters.
+
+    The user info ends at the last ``@`` in the string, so a URL with another ``@`` after the user info,
+    for example in its query, is masked up to that ``@``.
+    """
+    url_parts = mlrun.common.helpers.split_url_user_info(value)
+    if url_parts and url_parts.password is not None:
+        value = f"{url_parts.scheme}://{url_parts.username}:{_REDACTED}@{url_parts.location}"
+    return _SENSITIVE_QUERY_PARAM_REGEX.sub(rf"\g<1>{_REDACTED}", value)
 
 
 # populate config, skip errors when setting the config attributes and issue warnings instead

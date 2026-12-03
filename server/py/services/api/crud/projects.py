@@ -1161,6 +1161,7 @@ class Projects(
                 # already exist to reach this branch.
                 return existing
             project = project.copy(deep=True)
+            self._store_follower_trusted_issuers(project)
             project.status.state = mlrun.common.schemas.ProjectState.creating
             project.status.op_id = op_id
             # Not on the wire for this op (Orca's request has no updated_at field at
@@ -1381,6 +1382,8 @@ class Projects(
             )
             if outcome == follower_contract.ReplayOutcome.replay:
                 return existing
+            # Written before op_id advances, so a failed write is retried by the leader.
+            self._store_follower_trusted_issuers(project)
             # No updated_at on the wire for this op either — MLRun stamps its own
             # local time for when it applied the change.
             updated_at = datetime.datetime.now(datetime.UTC)
@@ -1470,3 +1473,18 @@ class Projects(
                 f"Invalid list-states cursor: {cursor}"
             ) from exc
         return updated_at, name
+
+    @staticmethod
+    def _store_follower_trusted_issuers(project: mlrun.common.schemas.Project):
+        """Write the pushed trusted issuers to the project's ConfigMap and drop them from ``project``.
+
+        Absent (None) leaves the ConfigMap alone, an empty list clears it. MLRun keeps issuers only in the
+        ConfigMap, so they must not reach the project row.
+        """
+        trusted_issuers = project.spec.trusted_issuers
+        if trusted_issuers is None:
+            return
+        services.api.crud.TrustedIssuers().store_trusted_issuers(
+            project.metadata.name, trusted_issuers
+        )
+        project.spec.trusted_issuers = None

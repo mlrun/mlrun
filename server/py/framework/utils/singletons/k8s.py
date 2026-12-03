@@ -1236,6 +1236,73 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
         )
 
     @staticmethod
+    def get_project_trusted_issuers_configmap_name(project_name: str) -> str:
+        if not project_name:
+            raise mlrun.errors.MLRunInvalidArgumentError(
+                "Project name is required to resolve the trusted issuers ConfigMap name"
+            )
+        return f"{mlrun.mlconf.trusted_issuers.configmap_prefix}{project_name}"
+
+    @raise_for_status_code
+    def store_project_trusted_issuers(
+        self,
+        project_name: str,
+        issuers: dict[str, str],
+        namespace: str = "",
+    ) -> str:
+        """Replace the project's trusted issuers ConfigMap with ``issuers``, creating it if missing.
+
+        ``issuers`` holds one key per issuer. The project label lets project deletion
+        remove the ConfigMap together with the project's other ConfigMaps.
+        """
+        name = self.get_project_trusted_issuers_configmap_name(project_name)
+        namespace = self.resolve_namespace(namespace)
+        body = client.V1ConfigMap(
+            kind="ConfigMap",
+            metadata=client.V1ObjectMeta(
+                name=name,
+                labels={mlrun_constants.MLRunInternalLabels.project: project_name},
+            ),
+            data=issuers,
+        )
+        try:
+            self.v1api.create_namespaced_config_map(
+                namespace=namespace,
+                body=body,
+                _request_timeout=self._resolve_k8s_timeout(),
+            )
+        except k8s_client_rest.ApiException as exc:
+            if exc.status != http.HTTPStatus.CONFLICT.value:
+                raise
+            self.v1api.replace_namespaced_config_map(
+                name,
+                namespace=namespace,
+                body=body,
+                _request_timeout=self._resolve_k8s_timeout(),
+            )
+        return name
+
+    @raise_for_status_code
+    def get_project_trusted_issuers(
+        self,
+        project_name: str,
+        namespace: str = "",
+    ) -> dict[str, str] | None:
+        """Return the project's trusted issuers ConfigMap data, or None when the ConfigMap does not exist."""
+        name = self.get_project_trusted_issuers_configmap_name(project_name)
+        try:
+            configmap = self.v1api.read_namespaced_config_map(
+                name,
+                self.resolve_namespace(namespace),
+                _request_timeout=self._resolve_k8s_timeout(),
+            )
+        except k8s_client_rest.ApiException as exc:
+            if exc.status == http.HTTPStatus.NOT_FOUND.value:
+                return None
+            raise
+        return configmap.data or {}
+
+    @staticmethod
     def _hash_label(value: str) -> str:
         return hashlib.sha224(value.encode()).hexdigest()
 

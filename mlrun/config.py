@@ -823,6 +823,10 @@ default_config = {
             "concurrent_token_deletions": 10,
         },
     },
+    "trusted_issuers": {
+        # A project's trusted issuers ConfigMap prefix
+        "configmap_prefix": "mlrun-project-issuers-",
+    },
     "feature_store": {
         "data_prefixes": {
             "default": "v3io:///projects/{project}/FeatureStore/{name}/{kind}",

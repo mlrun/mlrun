@@ -32,6 +32,7 @@ import mlrun.utils.singleton
 import framework.tests.unit.common_fixtures
 import framework.utils.projects.member
 import framework.utils.singletons.db
+import services.api.crud
 import services.api.crud.projects as projects_crud
 
 
@@ -948,6 +949,174 @@ class TestUpdateProjectFollowerPersistence(
             )
             expected_matches = ["proj"] if expected_labels.get(label) == value else []
             assert matching.projects == expected_matches
+
+
+def _make_issuers_project(
+    trusted_issuers: list[mlrun.common.schemas.TrustedIssuer] | None,
+) -> mlrun.common.schemas.Project:
+    return mlrun.common.schemas.Project(
+        metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+        spec=mlrun.common.schemas.ProjectSpec(
+            owner="jsmith", trusted_issuers=trusted_issuers
+        ),
+    )
+
+
+@pytest.fixture
+def store_issuers_mock(monkeypatch: pytest.MonkeyPatch) -> unittest.mock.MagicMock:
+    store_issuers = unittest.mock.MagicMock()
+    monkeypatch.setattr(
+        services.api.crud.TrustedIssuers, "store_trusted_issuers", store_issuers
+    )
+    return store_issuers
+
+
+def test_update_project_follower_writes_trusted_issuers_before_op_id_advances(
+    reset_projects_singleton: None,
+    patched_db_session: unittest.mock.MagicMock,
+    store_issuers_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stored_op_id = uuid.UUID(int=1)
+    existing = _make_follower_snapshot(
+        stored_op_id, mlrun.common.schemas.ProjectState.online
+    )
+    monkeypatch.setattr(
+        projects_crud.Projects,
+        "get_follower_project_snapshot",
+        lambda *a, **k: existing,
+    )
+    calls = unittest.mock.MagicMock()
+    calls.attach_mock(store_issuers_mock, "store_issuers")
+    patch_mock = unittest.mock.MagicMock()
+    calls.attach_mock(patch_mock, "patch")
+    monkeypatch.setattr(projects_crud.Projects, "patch_project", patch_mock)
+    issuers = [
+        mlrun.common.schemas.TrustedIssuer(name="okta", issuer_url="https://okta.com")
+    ]
+
+    projects_crud.Projects().update_project_follower(
+        "proj",
+        _make_issuers_project(issuers),
+        uuid.UUID(int=2),
+        prev_op_id=stored_op_id,
+    )
+
+    assert [call[0] for call in calls.mock_calls] == ["store_issuers", "patch"]
+    store_issuers_mock.assert_called_once_with("proj", issuers)
+    # MLRun stores no issuers in the project row.
+    assert "trusted_issuers" not in patch_mock.call_args.args[2]["spec"]
+
+
+@pytest.mark.parametrize("trusted_issuers, expect_write", [(None, False), ([], True)])
+def test_update_project_follower_absent_issuers_leave_configmap_and_empty_clears(
+    reset_projects_singleton: None,
+    patched_db_session: unittest.mock.MagicMock,
+    store_issuers_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted_issuers,
+    expect_write,
+):
+    stored_op_id = uuid.UUID(int=1)
+    existing = _make_follower_snapshot(
+        stored_op_id, mlrun.common.schemas.ProjectState.online
+    )
+    monkeypatch.setattr(
+        projects_crud.Projects,
+        "get_follower_project_snapshot",
+        lambda *a, **k: existing,
+    )
+    monkeypatch.setattr(projects_crud.Projects, "patch_project", unittest.mock.Mock())
+
+    projects_crud.Projects().update_project_follower(
+        "proj",
+        _make_issuers_project(trusted_issuers),
+        uuid.UUID(int=2),
+        prev_op_id=stored_op_id,
+    )
+
+    if expect_write:
+        store_issuers_mock.assert_called_once_with("proj", [])
+    else:
+        store_issuers_mock.assert_not_called()
+
+
+def test_update_project_follower_replay_does_not_rewrite_trusted_issuers(
+    reset_projects_singleton: None,
+    patched_db_session: unittest.mock.MagicMock,
+    store_issuers_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    op_id = uuid.UUID(int=2)
+    existing = _make_follower_snapshot(op_id, mlrun.common.schemas.ProjectState.online)
+    monkeypatch.setattr(
+        projects_crud.Projects,
+        "get_follower_project_snapshot",
+        lambda *a, **k: existing,
+    )
+
+    projects_crud.Projects().update_project_follower(
+        "proj",
+        _make_issuers_project([]),
+        op_id,
+        prev_op_id=uuid.UUID(int=1),
+    )
+
+    store_issuers_mock.assert_not_called()
+
+
+def test_update_project_follower_failed_issuers_write_does_not_advance_op_id(
+    reset_projects_singleton: None,
+    patched_db_session: unittest.mock.MagicMock,
+    store_issuers_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stored_op_id = uuid.UUID(int=1)
+    existing = _make_follower_snapshot(
+        stored_op_id, mlrun.common.schemas.ProjectState.online
+    )
+    monkeypatch.setattr(
+        projects_crud.Projects,
+        "get_follower_project_snapshot",
+        lambda *a, **k: existing,
+    )
+    patch_mock = unittest.mock.MagicMock()
+    monkeypatch.setattr(projects_crud.Projects, "patch_project", patch_mock)
+    store_issuers_mock.side_effect = mlrun.errors.MLRunRuntimeError("k8s down")
+
+    with pytest.raises(mlrun.errors.MLRunRuntimeError):
+        projects_crud.Projects().update_project_follower(
+            "proj",
+            _make_issuers_project([]),
+            uuid.UUID(int=2),
+            prev_op_id=stored_op_id,
+        )
+
+    patch_mock.assert_not_called()
+    assert existing.status.op_id == stored_op_id
+
+
+def test_prepare_create_project_writes_trusted_issuers_and_does_not_persist_them(
+    reset_projects_singleton: None,
+    patched_db_session: unittest.mock.MagicMock,
+    store_issuers_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        projects_crud.Projects, "get_follower_project_snapshot", lambda *a, **k: None
+    )
+    create_mock = unittest.mock.MagicMock()
+    monkeypatch.setattr(projects_crud.Projects, "create_project", create_mock)
+    issuers = [
+        mlrun.common.schemas.TrustedIssuer(name="okta", issuer_url="https://okta.com")
+    ]
+
+    projects_crud.Projects().prepare_create_project(
+        _make_issuers_project(issuers), uuid.UUID(int=1)
+    )
+
+    store_issuers_mock.assert_called_once_with("proj", issuers)
+    assert create_mock.call_args.args[1].spec.trusted_issuers is None
 
 
 def test_prepare_delete_project_absent_project_is_noop(

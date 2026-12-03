@@ -83,7 +83,7 @@ Examples:
 
 ### `config`
 
-Use the `config` CLI command to show the mlrun client environment configuration, such as location of artifacts and api.
+Use the `config` CLI command to show the mlrun client environment configuration, such as location of artifacts and api. Sensitive values are masked in the output.
 
 Example:  `mlrun config`
 

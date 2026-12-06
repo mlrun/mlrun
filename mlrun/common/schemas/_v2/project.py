@@ -70,7 +70,6 @@ class TrustedIssuer(pydantic.BaseModel):
     jwks_url: str | None = None
     audiences: list[str] | None = None
     identity_claim: str | None = None
-    jwks_cache_ttl: str | None = None
 
 
 class TrustedIssuerOut(pydantic.BaseModel):
@@ -81,7 +80,6 @@ class TrustedIssuerOut(pydantic.BaseModel):
     jwks_url: str | None = None
     audiences: list[str] | None = None
     identity_claim: str | None = None
-    jwks_cache_ttl: str | None = None
 
 
 class ProjectSpec(pydantic.BaseModel):
@@ -105,7 +103,6 @@ class ProjectSpec(pydantic.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.Field(
         default_factory=ProjectMonitoringSpec
     )
-    trusted_issuers: list[TrustedIssuer] | None = None
 
     model_config = pydantic.ConfigDict(extra="allow")
 
@@ -131,7 +128,6 @@ class ProjectSpecOut(pydantic.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.Field(
         default_factory=ProjectMonitoringSpec
     )
-    trusted_issuers: list[TrustedIssuer] | None = None
 
     # from_attributes lets the "full" list format coerce a ProjectSpec instance into
     # ProjectSpecOut (pydantic v1 did this implicitly via its dict() fallback).

@@ -64,19 +64,8 @@ async def list_trusted_issuers(
     ),
     db_session: Session = fastapi.Depends(framework.api.deps.get_db_session),
 ):
-    await run_in_threadpool(
-        framework.utils.singletons.project_member.get_project_member().ensure_project,
+    has_full_access = await _ensure_project_and_permissions(
         db_session,
-        project,
-        auth_info=auth_info,
-    )
-    verifier = framework.utils.auth.verifier.AuthVerifier()
-    # Any project reader may list, but only a caller with trusted-issuers read permission gets the full issuers.
-    await verifier.query_project_permissions(
-        project, mlrun.common.schemas.AuthorizationAction.read, auth_info
-    )
-    has_full_access = await verifier.query_project_resource_permissions(
-        mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
         project,
         "",
         mlrun.common.schemas.AuthorizationAction.read,
@@ -92,7 +81,7 @@ async def list_trusted_issuers(
 
 @router.get(
     "/projects/{project}/trusted-issuers/{name}",
-    response_model=mlrun.common.schemas.TrustedIssuer,
+    response_model=mlrun.common.schemas.TrustedIssuerOut,
 )
 async def get_trusted_issuer(
     project: str,
@@ -102,15 +91,19 @@ async def get_trusted_issuer(
     ),
     db_session: Session = fastapi.Depends(framework.api.deps.get_db_session),
 ):
-    await _ensure_project_and_permissions(
+    has_full_access = await _ensure_project_and_permissions(
         db_session,
         project,
         name,
         mlrun.common.schemas.AuthorizationAction.read,
         auth_info,
+        raise_on_forbidden=False,
     )
     return await run_in_threadpool(
-        services.api.crud.TrustedIssuers().get_trusted_issuer, project, name
+        services.api.crud.TrustedIssuers().get_trusted_issuer,
+        project,
+        name,
+        full_access=has_full_access,
     )
 
 
@@ -145,7 +138,12 @@ async def _ensure_project_and_permissions(
     issuer_name: str,
     action: mlrun.common.schemas.AuthorizationAction,
     auth_info: mlrun.common.schemas.AuthInfo,
-):
+    raise_on_forbidden: bool = True,
+) -> bool:
+    """
+    Without ``raise_on_forbidden`` a caller lacking the trusted-issuer permission gets False instead of an error,
+    as long as it has project read: any project reader may read, but only a permitted caller gets the full issuers.
+    """
     # ensure_project returns 404 for a missing project and populates the OPA owner cache,
     # same as the project secrets endpoints.
     await run_in_threadpool(
@@ -154,12 +152,16 @@ async def _ensure_project_and_permissions(
         project,
         auth_info=auth_info,
     )
-    await (
-        framework.utils.auth.verifier.AuthVerifier().query_project_resource_permissions(
-            mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
-            project,
-            issuer_name,
-            action,
-            auth_info,
+    verifier = framework.utils.auth.verifier.AuthVerifier()
+    if not raise_on_forbidden:
+        await verifier.query_project_permissions(
+            project, mlrun.common.schemas.AuthorizationAction.read, auth_info
         )
+    return await verifier.query_project_resource_permissions(
+        mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
+        project,
+        issuer_name,
+        action,
+        auth_info,
+        raise_on_forbidden=raise_on_forbidden,
     )

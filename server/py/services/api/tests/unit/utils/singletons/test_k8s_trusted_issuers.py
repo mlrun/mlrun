@@ -42,51 +42,121 @@ def test_configmap_name_is_prefix_plus_project(k8s_helper):
 @pytest.mark.parametrize("project_name", ["", None])
 def test_empty_project_name_is_rejected(k8s_helper, project_name):
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
-        k8s_helper.store_project_trusted_issuers(project_name, {})
+        k8s_helper.store_project_trusted_issuer(project_name, "okta", "{}")
+    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
+        k8s_helper.delete_project_trusted_issuer(project_name, "okta")
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
         k8s_helper.get_project_trusted_issuers(project_name)
     k8s_helper.v1api.create_namespaced_config_map.assert_not_called()
     k8s_helper.v1api.read_namespaced_config_map.assert_not_called()
 
 
-def test_store_creates_configmap_with_project_label(k8s_helper):
-    issuers = {"okta": '{"name": "okta"}'}
+def test_store_creates_missing_configmap_with_project_label(k8s_helper):
+    k8s_helper.v1api.read_namespaced_config_map.side_effect = (
+        k8s_client_rest.ApiException(status=http.HTTPStatus.NOT_FOUND.value)
+    )
 
-    name = k8s_helper.store_project_trusted_issuers("my-project", issuers)
+    k8s_helper.store_project_trusted_issuer("my-project", "okta", '{"name": "okta"}')
 
-    assert name == k8s_helper.get_project_trusted_issuers_configmap_name("my-project")
     body = k8s_helper.v1api.create_namespaced_config_map.call_args.kwargs["body"]
-    assert body.metadata.name == name
+    assert body.metadata.name == k8s_helper.get_project_trusted_issuers_configmap_name(
+        "my-project"
+    )
     assert body.metadata.labels == {
         mlrun_constants.MLRunInternalLabels.project: "my-project"
     }
-    assert body.data == issuers
+    assert body.data == {"okta": '{"name": "okta"}'}
     k8s_helper.v1api.replace_namespaced_config_map.assert_not_called()
 
 
-def test_store_replaces_existing_configmap(k8s_helper):
-    k8s_helper.v1api.create_namespaced_config_map.side_effect = (
-        k8s_client_rest.ApiException(status=http.HTTPStatus.CONFLICT.value)
-    )
+def test_store_merges_into_the_configmap_that_was_read(k8s_helper):
+    configmap = unittest.mock.Mock(data={"other": "{}"})
+    k8s_helper.v1api.read_namespaced_config_map.return_value = configmap
 
-    name = k8s_helper.store_project_trusted_issuers("my-project", {})
+    k8s_helper.store_project_trusted_issuer("my-project", "okta", '{"name": "okta"}')
 
+    # The object that was read is the one replaced, so its resourceVersion guards against a concurrent write.
     replace_call = k8s_helper.v1api.replace_namespaced_config_map
     replace_call.assert_called_once()
-    assert replace_call.call_args.args[0] == name
-    # An empty list clears the issuers but keeps the ConfigMap.
-    assert replace_call.call_args.kwargs["body"].data == {}
+    assert replace_call.call_args.kwargs["body"] is configmap
+    assert configmap.data == {"other": "{}", "okta": '{"name": "okta"}'}
+    k8s_helper.v1api.create_namespaced_config_map.assert_not_called()
+
+
+def test_store_retries_on_conflict(k8s_helper):
+    k8s_helper.v1api.read_namespaced_config_map.return_value = unittest.mock.Mock(
+        data={}
+    )
+    k8s_helper.v1api.replace_namespaced_config_map.side_effect = [
+        k8s_client_rest.ApiException(status=http.HTTPStatus.CONFLICT.value),
+        None,
+    ]
+
+    k8s_helper.store_project_trusted_issuer("my-project", "okta", "{}")
+
+    assert k8s_helper.v1api.read_namespaced_config_map.call_count == 2
+    assert k8s_helper.v1api.replace_namespaced_config_map.call_count == 2
 
 
 def test_store_propagates_other_errors(k8s_helper):
-    k8s_helper.v1api.create_namespaced_config_map.side_effect = (
+    k8s_helper.v1api.read_namespaced_config_map.return_value = unittest.mock.Mock(
+        data={}
+    )
+    k8s_helper.v1api.replace_namespaced_config_map.side_effect = (
         k8s_client_rest.ApiException(status=http.HTTPStatus.FORBIDDEN.value)
     )
 
     with pytest.raises(mlrun.errors.MLRunAccessDeniedError):
-        k8s_helper.store_project_trusted_issuers("my-project", {})
+        k8s_helper.store_project_trusted_issuer("my-project", "okta", "{}")
+
+    assert k8s_helper.v1api.replace_namespaced_config_map.call_count == 1
+
+
+def test_delete_removes_only_the_given_key(k8s_helper):
+    configmap = unittest.mock.Mock(data={"a": "{}", "b": "{}"})
+    k8s_helper.v1api.read_namespaced_config_map.return_value = configmap
+
+    k8s_helper.delete_project_trusted_issuer("my-project", "a")
+
+    replace_call = k8s_helper.v1api.replace_namespaced_config_map
+    assert replace_call.call_args.kwargs["body"] is configmap
+    assert configmap.data == {"b": "{}"}
+    k8s_helper.v1api.delete_namespaced_config_map.assert_not_called()
+
+
+def test_delete_last_issuer_deletes_the_configmap(k8s_helper):
+    k8s_helper.v1api.read_namespaced_config_map.return_value = unittest.mock.Mock(
+        data={"a": "{}"}
+    )
+
+    name = k8s_helper.delete_project_trusted_issuer("my-project", "a")
+
+    k8s_helper.v1api.delete_namespaced_config_map.assert_called_once()
+    assert k8s_helper.v1api.delete_namespaced_config_map.call_args.args[0] == name
+    k8s_helper.v1api.replace_namespaced_config_map.assert_not_called()
+
+
+def test_delete_missing_issuer_is_a_noop(k8s_helper):
+    k8s_helper.v1api.read_namespaced_config_map.return_value = unittest.mock.Mock(
+        data={"b": "{}"}
+    )
+
+    k8s_helper.delete_project_trusted_issuer("my-project", "a")
 
     k8s_helper.v1api.replace_namespaced_config_map.assert_not_called()
+    k8s_helper.v1api.delete_namespaced_config_map.assert_not_called()
+
+
+def test_delete_from_missing_configmap_is_a_noop(k8s_helper):
+    k8s_helper.v1api.read_namespaced_config_map.side_effect = (
+        k8s_client_rest.ApiException(status=http.HTTPStatus.NOT_FOUND.value)
+    )
+
+    k8s_helper.delete_project_trusted_issuer("my-project", "a")
+
+    k8s_helper.v1api.create_namespaced_config_map.assert_not_called()
+    k8s_helper.v1api.replace_namespaced_config_map.assert_not_called()
+    k8s_helper.v1api.delete_namespaced_config_map.assert_not_called()
 
 
 def test_get_returns_data_or_none_when_missing(k8s_helper):

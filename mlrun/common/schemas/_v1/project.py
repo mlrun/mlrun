@@ -72,7 +72,6 @@ class TrustedIssuer(pydantic.v1.BaseModel):
     jwks_url: str | None = None
     audiences: list[str] | None = None
     identity_claim: str | None = None
-    jwks_cache_ttl: str | None = None
 
 
 class TrustedIssuerOut(pydantic.v1.BaseModel):
@@ -83,7 +82,6 @@ class TrustedIssuerOut(pydantic.v1.BaseModel):
     jwks_url: str | None = None
     audiences: list[str] | None = None
     identity_claim: str | None = None
-    jwks_cache_ttl: str | None = None
 
 
 class ProjectSpec(pydantic.v1.BaseModel):
@@ -107,7 +105,6 @@ class ProjectSpec(pydantic.v1.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.v1.Field(
         default_factory=ProjectMonitoringSpec
     )
-    trusted_issuers: list[TrustedIssuer] | None = None
 
     class Config:
         extra = pydantic.v1.Extra.allow
@@ -134,7 +131,6 @@ class ProjectSpecOut(pydantic.v1.BaseModel):
     model_monitoring: ProjectMonitoringSpec = pydantic.v1.Field(
         default_factory=ProjectMonitoringSpec
     )
-    trusted_issuers: list[TrustedIssuer] | None = None
 
     class Config:
         extra = pydantic.v1.Extra.allow

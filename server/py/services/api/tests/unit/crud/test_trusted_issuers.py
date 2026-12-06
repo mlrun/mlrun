@@ -40,48 +40,54 @@ def _issuer(name: str = "okta", **kwargs) -> mlrun.common.schemas.TrustedIssuer:
     return mlrun.common.schemas.TrustedIssuer(name=name, **kwargs)
 
 
-def test_store_trusted_issuer_adds_to_existing_issuers(k8s_helper):
-    k8s_helper.get_project_trusted_issuers.return_value = {"other": '{"name": "other"}'}
+def _stored_issuer(issuer: mlrun.common.schemas.TrustedIssuer) -> str:
+    return services.api.crud.TrustedIssuers._serialize_issuer(issuer)
 
+
+def test_store_trusted_issuer_writes_only_the_set_fields(k8s_helper):
     services.api.crud.TrustedIssuers().store_trusted_issuer(
         PROJECT, _issuer(audiences=["aud"])
     )
 
-    project, stored = k8s_helper.store_project_trusted_issuers.call_args.args
-    assert project == PROJECT
-    assert stored["other"] == '{"name": "other"}'
+    project, name, stored = k8s_helper.store_project_trusted_issuer.call_args.args
+    assert (project, name) == (PROJECT, "okta")
     # Only the fields that were set are written, with no MLRun-side defaults.
-    assert json.loads(stored["okta"]) == {
-        "name": "okta",
+    assert json.loads(stored) == {
+        "issuer_name": "okta",
         "issuer_url": "https://okta.example.com",
         "audiences": ["aud"],
     }
 
 
-def test_store_trusted_issuers_replaces_the_whole_list(k8s_helper):
-    services.api.crud.TrustedIssuers().store_trusted_issuers(
-        PROJECT, [_issuer("a"), _issuer("b")]
-    )
+@pytest.mark.parametrize(
+    "issuer_kwargs",
+    [
+        {},
+        {
+            "jwks_url": "https://okta.example.com/keys",
+            "audiences": ["aud"],
+            "identity_claim": "email",
+        },
+    ],
+)
+def test_stored_issuer_round_trip(k8s_helper, issuer_kwargs):
+    issuer = _issuer(**issuer_kwargs)
+    services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, issuer)
+    stored = k8s_helper.store_project_trusted_issuer.call_args.args[2]
+    assert "name" not in json.loads(stored)
+    k8s_helper.get_project_trusted_issuers.return_value = {"okta": stored}
 
-    k8s_helper.get_project_trusted_issuers.assert_not_called()
-    project, stored = k8s_helper.store_project_trusted_issuers.call_args.args
-    assert project == PROJECT
-    assert set(stored) == {"a", "b"}
-
-
-def test_store_trusted_issuers_empty_list_clears(k8s_helper):
-    services.api.crud.TrustedIssuers().store_trusted_issuers(PROJECT, [])
-
-    k8s_helper.store_project_trusted_issuers.assert_called_once_with(PROJECT, {})
-
-
-def test_store_trusted_issuers_rejects_duplicate_names(k8s_helper):
-    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
-        services.api.crud.TrustedIssuers().store_trusted_issuers(
-            PROJECT, [_issuer("a"), _issuer("a")]
+    for issuer_out in (
+        services.api.crud.TrustedIssuers().get_trusted_issuer(
+            PROJECT, "okta", full_access=True
+        ),
+        services.api.crud.TrustedIssuers().list_trusted_issuers(
+            PROJECT, full_access=True
+        )[0],
+    ):
+        assert issuer_out == mlrun.common.schemas.TrustedIssuerOut(
+            **issuer.model_dump()
         )
-
-    k8s_helper.store_project_trusted_issuers.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -108,7 +114,7 @@ def test_store_trusted_issuer_validation(k8s_helper, issuer_kwargs):
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
         services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, issuer)
 
-    k8s_helper.store_project_trusted_issuers.assert_not_called()
+    k8s_helper.store_project_trusted_issuer.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -116,44 +122,37 @@ def test_store_trusted_issuer_validation(k8s_helper, issuer_kwargs):
     [
         {},
         {"jwks_url": None, "audiences": None, "identity_claim": None},
-        # An unset optional field arrives from orca as an empty value.
-        {
-            "jwks_url": "",
-            "audiences": [],
-            "identity_claim": "",
-            "jwks_cache_ttl": "",
-        },
+        {"jwks_url": "", "audiences": [], "identity_claim": ""},
     ],
 )
 def test_store_trusted_issuer_with_unset_optional_fields(k8s_helper, optional_fields):
-    issuer = _issuer(**optional_fields)
-
-    services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, issuer)
-    services.api.crud.TrustedIssuers().store_trusted_issuers(PROJECT, [issuer])
+    services.api.crud.TrustedIssuers().store_trusted_issuer(
+        PROJECT, _issuer(**optional_fields)
+    )
 
     # Unset optional fields are left out of what is written, whatever form they arrived in.
-    for call in k8s_helper.store_project_trusted_issuers.call_args_list:
-        assert json.loads(call.args[1]["okta"]) == {
-            "name": "okta",
-            "issuer_url": "https://okta.example.com",
-        }
+    stored = k8s_helper.store_project_trusted_issuer.call_args.args[2]
+    assert json.loads(stored) == {
+        "issuer_name": "okta",
+        "issuer_url": "https://okta.example.com",
+    }
 
 
-def test_store_trusted_issuer_rejects_jwks_cache_ttl(k8s_helper):
-    issuer = _issuer(jwks_cache_ttl="10m")
+def test_store_trusted_issuer_ignores_jwks_cache_ttl(k8s_helper):
+    issuer = mlrun.common.schemas.TrustedIssuer(
+        name="okta", issuer_url="https://okta.example.com", jwks_cache_ttl="10m"
+    )
 
-    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
-        services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, issuer)
-    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
-        services.api.crud.TrustedIssuers().store_trusted_issuers(PROJECT, [issuer])
+    services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, issuer)
 
-    k8s_helper.store_project_trusted_issuers.assert_not_called()
+    stored = k8s_helper.store_project_trusted_issuer.call_args.args[2]
+    assert "jwks_cache_ttl" not in json.loads(stored)
 
 
 def test_list_trusted_issuers_names_only_without_full_access(k8s_helper):
     k8s_helper.get_project_trusted_issuers.return_value = {
-        "b": _issuer("b").model_dump_json(),
-        "a": _issuer("a").model_dump_json(),
+        "b": _stored_issuer(_issuer("b")),
+        "a": _stored_issuer(_issuer("a")),
     }
 
     issuers = services.api.crud.TrustedIssuers().list_trusted_issuers(PROJECT)
@@ -166,7 +165,7 @@ def test_list_trusted_issuers_names_only_without_full_access(k8s_helper):
 
 def test_list_trusted_issuers_full_access(k8s_helper):
     k8s_helper.get_project_trusted_issuers.return_value = {
-        "a": _issuer("a", audiences=["aud"]).model_dump_json(exclude_none=True)
+        "a": _stored_issuer(_issuer("a", audiences=["aud"]))
     }
 
     issuers = services.api.crud.TrustedIssuers().list_trusted_issuers(
@@ -188,29 +187,30 @@ def test_list_trusted_issuers_missing_configmap_is_empty(k8s_helper):
 
 def test_get_trusted_issuer(k8s_helper):
     k8s_helper.get_project_trusted_issuers.return_value = {
-        "a": _issuer("a").model_dump_json(exclude_none=True)
+        "a": _stored_issuer(_issuer("a"))
     }
 
-    assert services.api.crud.TrustedIssuers().get_trusted_issuer(PROJECT, "a") == (
-        _issuer("a")
+    assert services.api.crud.TrustedIssuers().get_trusted_issuer(
+        PROJECT, "a", full_access=True
+    ) == mlrun.common.schemas.TrustedIssuerOut(
+        name="a", issuer_url="https://a.example.com"
     )
     with pytest.raises(mlrun.errors.MLRunNotFoundError):
         services.api.crud.TrustedIssuers().get_trusted_issuer(PROJECT, "missing")
 
 
+def test_get_trusted_issuer_names_only_without_full_access(k8s_helper):
+    k8s_helper.get_project_trusted_issuers.return_value = {
+        "a": _stored_issuer(_issuer("a"))
+    }
+
+    assert services.api.crud.TrustedIssuers().get_trusted_issuer(
+        PROJECT, "a"
+    ) == mlrun.common.schemas.TrustedIssuerOut(name="a")
+
+
 def test_delete_trusted_issuer(k8s_helper):
-    k8s_helper.get_project_trusted_issuers.return_value = {"a": "{}", "b": "{}"}
-
     services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a")
 
-    k8s_helper.store_project_trusted_issuers.assert_called_once_with(
-        PROJECT, {"b": "{}"}
-    )
-
-
-def test_delete_missing_trusted_issuer_is_a_noop(k8s_helper):
-    k8s_helper.get_project_trusted_issuers.return_value = {"b": "{}"}
-
-    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a")
-
-    k8s_helper.store_project_trusted_issuers.assert_not_called()
+    k8s_helper.get_project_trusted_issuers.assert_not_called()
+    k8s_helper.delete_project_trusted_issuer.assert_called_once_with(PROJECT, "a")

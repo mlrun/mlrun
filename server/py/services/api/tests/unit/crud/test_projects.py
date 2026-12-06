@@ -986,11 +986,10 @@ def test_update_project_follower_writes_trusted_issuers_before_op_id_advances(
         "get_follower_project_snapshot",
         lambda *a, **k: existing,
     )
+    store_mock = _patch_stored_project(monkeypatch, existing)
     calls = unittest.mock.MagicMock()
     calls.attach_mock(store_issuers_mock, "store_issuers")
-    patch_mock = unittest.mock.MagicMock()
-    calls.attach_mock(patch_mock, "patch")
-    monkeypatch.setattr(projects_crud.Projects, "patch_project", patch_mock)
+    calls.attach_mock(store_mock, "store_project")
     issuers = [
         mlrun.common.schemas.TrustedIssuer(name="okta", issuer_url="https://okta.com")
     ]
@@ -1002,10 +1001,13 @@ def test_update_project_follower_writes_trusted_issuers_before_op_id_advances(
         prev_op_id=stored_op_id,
     )
 
-    assert [call[0] for call in calls.mock_calls] == ["store_issuers", "patch"]
+    assert [call[0] for call in calls.mock_calls] == [
+        "store_issuers",
+        "store_project",
+    ]
     store_issuers_mock.assert_called_once_with("proj", issuers)
     # MLRun stores no issuers in the project row.
-    assert "trusted_issuers" not in patch_mock.call_args.args[2]["spec"]
+    assert store_mock.call_args.args[2].spec.trusted_issuers is None
 
 
 @pytest.mark.parametrize("trusted_issuers, expect_write", [(None, False), ([], True)])
@@ -1026,7 +1028,7 @@ def test_update_project_follower_absent_issuers_leave_configmap_and_empty_clears
         "get_follower_project_snapshot",
         lambda *a, **k: existing,
     )
-    monkeypatch.setattr(projects_crud.Projects, "patch_project", unittest.mock.Mock())
+    _patch_stored_project(monkeypatch, existing)
 
     projects_crud.Projects().update_project_follower(
         "proj",
@@ -1080,8 +1082,7 @@ def test_update_project_follower_failed_issuers_write_does_not_advance_op_id(
         "get_follower_project_snapshot",
         lambda *a, **k: existing,
     )
-    patch_mock = unittest.mock.MagicMock()
-    monkeypatch.setattr(projects_crud.Projects, "patch_project", patch_mock)
+    store_mock = _patch_stored_project(monkeypatch, existing)
     store_issuers_mock.side_effect = mlrun.errors.MLRunRuntimeError("k8s down")
 
     with pytest.raises(mlrun.errors.MLRunRuntimeError):
@@ -1092,7 +1093,7 @@ def test_update_project_follower_failed_issuers_write_does_not_advance_op_id(
             prev_op_id=stored_op_id,
         )
 
-    patch_mock.assert_not_called()
+    store_mock.assert_not_called()
     assert existing.status.op_id == stored_op_id
 
 

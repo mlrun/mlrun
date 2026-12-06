@@ -114,8 +114,13 @@ class TrustedIssuers(
 
     @staticmethod
     def _validate_https_url(field: str, url: str):
-        parsed_url = urllib.parse.urlparse(url)
-        if parsed_url.scheme != "https" or not parsed_url.hostname:
+        try:
+            parsed_url = urllib.parse.urlparse(url)
+            valid = parsed_url.scheme == "https" and bool(parsed_url.hostname)
+        except ValueError:
+            # urlparse raises on malformed hosts such as "https://["
+            valid = False
+        if not valid:
             raise mlrun.errors.MLRunInvalidArgumentError(
                 f"Trusted issuer {field} must be an https URL: {field}={url}"
             )

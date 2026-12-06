@@ -101,6 +101,8 @@ def test_stored_issuer_round_trip(k8s_helper, issuer_kwargs):
         {"name": "a" * 254},
         {"issuer_url": "http://insecure.example.com"},
         {"issuer_url": "https://"},
+        {"issuer_url": "https://["},
+        {"jwks_url": "https://["},
         {"jwks_url": "http://insecure.example.com/jwks"},
     ],
 )

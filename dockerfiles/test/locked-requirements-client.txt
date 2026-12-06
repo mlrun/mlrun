@@ -746,7 +746,6 @@ click==8.5.0 \
     #   dask
     #   distributed
     #   flask
-    #   iguazio
     #   import-linter
     #   kfp
     #   litestar
@@ -2061,7 +2060,6 @@ httpx==0.28.1 \
     --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
     # via
     #   -r dev-requirements.txt
-    #   iguazio
     #   litestar
     #   openai
 huggingface-hub==0.36.2 \
@@ -2070,6 +2068,10 @@ huggingface-hub==0.36.2 \
     # via
     #   tokenizers
     #   transformers
+humanfriendly==10.0 \
+    --hash=sha256:1697e1a8a8f550fd43c2865cd84542fc175a61dcb779b6fee18cf6b6ccba1477 \
+    --hash=sha256:6b0b831ce8f15f7300721aa49829fc4e83921a9a301cc7f606be6686a2288ddc
+    # via -r requirements.txt
 hypothesis==6.170.9 \
     --hash=sha256:02118a59ddace6a0302a4973dbcf3d04e23c9e6307f174ff849a36869ae0302b \
     --hash=sha256:03f2d490c8765d228f813d2eb6895633008fc8c9e41d29e86188630f33b449ef \
@@ -2164,10 +2166,6 @@ idna==3.20 \
     #   requests
     #   snowflake-connector-python
     #   yarl
-iguazio==0.2.9 \
-    --hash=sha256:aa82e8e17074c7598a534c840715da57d948dd6665fa4c6fb17cd672857de0f5 \
-    --hash=sha256:e69e11e40df3faf64ace85cf5bd0a763bd4b943814b154974f57cb3db8a27093
-    # via -r dockerfiles/test/requirements.txt
 import-linter==2.15 \
     --hash=sha256:1da912bea5e172a82a3ce617b5543f75cf64dc0d8f4d9b46c5578b68ccb81590 \
     --hash=sha256:9aaf16a88ac1e99d5a464cd7f66b6a05f7060bfa761162e0ed441773a267ed3b
@@ -2184,7 +2182,6 @@ inflection==0.5.1 \
     --hash=sha256:f38b2b640938a4f35ade69ac3d053042959b62a0f1076a5bbaa1b9526605a8a2
     # via
     #   -r requirements.txt
-    #   iguazio
     #   mlrun-pipelines-kfp-v1-8
 iniconfig==2.3.1 \
     --hash=sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960 \
@@ -4149,6 +4146,10 @@ pyparsing==3.3.3 \
     # via
     #   httplib2
     #   matplotlib
+pyreadline3==3.5.6 ; sys_platform == 'win32' \
+    --hash=sha256:61e53218b99656091ddb077df9e71f25850e72e030b6183b39c9b7e6e4f4a9bf \
+    --hash=sha256:8449b734232e42a5dcd74048e39b60db2839a4c38cf3ae2bf7707d58b5389c0d
+    # via humanfriendly
 pytest==9.1.1 \
     --hash=sha256:1088fbde8f2b49d95a549a195707afa7a76a3ce9bcadc26b6d71f0ffda5fe313 \
     --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
@@ -4365,7 +4366,6 @@ pyyaml==6.0.3 \
     #   distributed
     #   evidently
     #   huggingface-hub
-    #   iguazio
     #   kfp
     #   kubernetes
     #   litestar

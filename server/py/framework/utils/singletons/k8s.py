@@ -1329,9 +1329,16 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
             )
         else:
             # No issuers left, so delete the empty ConfigMap
+            # Preconditions make a concurrent addition fail with a conflict instead of being deleted
             self.v1api.delete_namespaced_config_map(
                 configmap_name,
                 namespace,
+                body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(
+                        resource_version=configmap.metadata.resource_version,
+                        uid=configmap.metadata.uid,
+                    )
+                ),
                 _request_timeout=self._resolve_k8s_timeout(),
             )
         return configmap_name

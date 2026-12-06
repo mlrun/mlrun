@@ -125,14 +125,19 @@ def test_delete_removes_only_the_given_key(k8s_helper):
 
 
 def test_delete_last_issuer_deletes_the_configmap(k8s_helper):
-    k8s_helper.v1api.read_namespaced_config_map.return_value = unittest.mock.Mock(
-        data={"a": "{}"}
-    )
+    configmap = unittest.mock.Mock(data={"a": "{}"})
+    configmap.metadata.resource_version = "7"
+    configmap.metadata.uid = "uid-1"
+    k8s_helper.v1api.read_namespaced_config_map.return_value = configmap
 
     name = k8s_helper.delete_project_trusted_issuer("my-project", "a")
 
     k8s_helper.v1api.delete_namespaced_config_map.assert_called_once()
-    assert k8s_helper.v1api.delete_namespaced_config_map.call_args.args[0] == name
+    delete_call = k8s_helper.v1api.delete_namespaced_config_map.call_args
+    assert delete_call.args[0] == name
+    preconditions = delete_call.kwargs["body"].preconditions
+    assert preconditions.resource_version == "7"
+    assert preconditions.uid == "uid-1"
     k8s_helper.v1api.replace_namespaced_config_map.assert_not_called()
 
 

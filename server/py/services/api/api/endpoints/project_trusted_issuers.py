@@ -44,7 +44,7 @@ async def store_trusted_issuer(
         db_session,
         project,
         issuer.name,
-        mlrun.common.schemas.AuthorizationAction.create,
+        mlrun.common.schemas.AuthorizationAction.store,
         auth_info,
     )
     await run_in_threadpool(

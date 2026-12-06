@@ -85,7 +85,7 @@ def test_store_trusted_issuer(
         mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
         PROJECT,
         "okta",
-        mlrun.common.schemas.AuthorizationAction.create,
+        mlrun.common.schemas.AuthorizationAction.store,
     )
     store_call.assert_called_once()
 

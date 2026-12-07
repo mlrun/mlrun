@@ -660,6 +660,7 @@ jobs:
           make install-requirements install-complete-requirements update-version-file
 
     - name: Run System Tests
+      id: run_tests
       env:
         LATEST_SYSTEM_TEST_DATA_CLUSTER_IP: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_IP }}
         LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME }}
@@ -678,12 +679,12 @@ jobs:
     - name: Configure AWS credentials for SNS
       # configured after the tests, so the tests don't pick up these credentials
       id: sns_creds
-      if: ${{ !cancelled() && hashFiles('system-tests-report.json') != '' }}
+      if: ${{ !cancelled() && steps.run_tests.outcome != 'skipped' && hashFiles('system-tests-report.json') != '' }}
       continue-on-error: true
       uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
       with:
         role-to-assume: ${{ secrets.SNS_PUBLISHER_ROLE_ARN }}
-        role-session-name: mlrun-system-tests-notify-${{ github.run_id }}
+        role-session-name: mlrun-system-tests-notify-${{ github.run_id }}-${{ matrix.test_component }}
         aws-region: ${{ env.AWS_REGION }}
 
     - name: Notify Slack via SNS
@@ -699,7 +700,7 @@ jobs:
 
         import boto3
 
-        with open("system-tests-report.json") as report_file:
+        with open("system-tests-report.json", encoding="utf-8") as report_file:
             report = json.load(report_file)
 
         sns = boto3.client("sns")

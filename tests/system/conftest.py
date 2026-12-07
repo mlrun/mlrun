@@ -106,6 +106,11 @@ def pytest_runtest_makereport(item: Function, call: CallInfo) -> TestReport:
     #     print(f"Failed to post test report to slack: {exc}")
 
 
+_MAX_REPORTED_TESTS = 10
+# AWS SNS Publish requires Subject to be strictly less than 100 characters
+_SNS_SUBJECT_MAX_LENGTH = 99
+
+
 @dataclasses.dataclass
 class SessionSummary:
     title: str
@@ -115,8 +120,8 @@ class SessionSummary:
     succeeded: bool
     total_executed_tests: int
     total_failed_tests: int
-    # node id and whether the test failed, for up to 10 tests that did not pass
-    not_passed_tests: list[tuple[str, bool]]
+    # (node_id, pytest outcome) for tests that did not pass
+    not_passed_tests: list[tuple[str, str]]
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
@@ -129,7 +134,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
 
     # write the report first, so a slack failure doesn't prevent it
     if report_path:
-        write_session_report(summary=summary, report_path=report_path)
+        try:
+            write_session_report(summary=summary, report_path=report_path)
+        except OSError as exc:
+            print(f"Failed to write session report to {report_path}: {exc}")
 
     if slack_url:
         post_report_session_finish_to_slack(
@@ -143,7 +151,8 @@ def post_report_session_finish_to_slack(
 ):
     text = f"*{summary.title}*\n{summary.session_info}"
     data = {"text": text, "attachments": []}
-    for node_id, test_failed in summary.not_passed_tests:
+    for node_id, outcome in summary.not_passed_tests[:_MAX_REPORTED_TESTS]:
+        test_failed = outcome == "failed"
         data["attachments"].append(
             {
                 "color": "danger" if test_failed else "good",
@@ -161,27 +170,22 @@ def post_report_session_finish_to_slack(
 
 
 def write_session_report(summary: SessionSummary, report_path: str):
-    if summary.succeeded:
-        result = f"passed ({summary.total_executed_tests} tests)"
-    else:
-        result = (
-            f"failed ({summary.total_failed_tests} of {summary.total_executed_tests})"
-        )
+    subject = _build_sns_subject(summary=summary)
 
-    subject = f"System tests {summary.component}"
-    if summary.branch:
-        subject += f" [{summary.branch}]"
-    subject += f": {result}"
+    # list failed tests first so skipped tests don't crowd them out of the cap
+    reported_tests = sorted(
+        summary.not_passed_tests, key=lambda item: item[1] != "failed"
+    )[:_MAX_REPORTED_TESTS]
 
     message = f"{summary.title}\n{summary.session_info}"
-    if summary.not_passed_tests:
+    if reported_tests:
         message += "\n\nTests that did not pass:"
-    for node_id, test_failed in summary.not_passed_tests:
-        message += f"\n{node_id} - {'Failed' if test_failed else 'Passed'}"
+    for node_id, outcome in reported_tests:
+        message += f"\n{node_id} - {outcome.capitalize()}"
 
-    # keys are sns publish arguments, SNS subject is limited to 100 characters
-    report = {"Subject": subject[:100], "Message": message}
-    with open(report_path, "w") as report_file:
+    # keys are SNS publish arguments
+    report = {"Subject": subject, "Message": message}
+    with open(report_path, "w", encoding="utf-8") as report_file:
         json.dump(report, report_file)
 
 
@@ -265,7 +269,7 @@ def _build_session_summary(
 
     # skip passed tests, listing them spams the channel and can exceed the message size limit
     not_passed_tests = [
-        (item.nodeid, test_report.failed)
+        (item.nodeid, test_report.outcome)
         for item, test_report in session.results.items()
         if not test_report.passed
     ]
@@ -278,5 +282,41 @@ def _build_session_summary(
         succeeded=exitstatus == ExitCode.OK,
         total_executed_tests=total_executed_tests,
         total_failed_tests=total_failed_tests,
-        not_passed_tests=not_passed_tests[:10],
+        not_passed_tests=not_passed_tests,
     )
+
+
+def _build_sns_subject(summary: SessionSummary) -> str:
+    if summary.succeeded:
+        result = f"passed ({summary.total_executed_tests} tests)"
+    else:
+        result = (
+            f"failed ({summary.total_failed_tests} of {summary.total_executed_tests})"
+        )
+
+    component = " ".join(
+        "".join(ch if ch.isprintable() else " " for ch in summary.component).split()
+    )
+    branch = " ".join(
+        "".join(ch if ch.isprintable() else " " for ch in summary.branch).split()
+    )
+
+    prefix = f"System tests {component}"
+    suffix = f": {result}"
+    if branch:
+        # reserve space for " [" + "]"
+        max_branch_len = _SNS_SUBJECT_MAX_LENGTH - len(prefix) - len(suffix) - 3
+        if max_branch_len > 0:
+            if len(branch) > max_branch_len:
+                branch = (
+                    f"{branch[: max_branch_len - 3]}..."
+                    if max_branch_len > 3
+                    else branch[:max_branch_len]
+                )
+            subject = f"{prefix} [{branch}]{suffix}"
+        else:
+            subject = f"{prefix}{suffix}"
+    else:
+        subject = f"{prefix}{suffix}"
+
+    return subject[:_SNS_SUBJECT_MAX_LENGTH]

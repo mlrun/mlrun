@@ -37,7 +37,7 @@ import framework.utils.clients.helpers as clients_helpers
 import framework.utils.clients.service_account_token as service_account_token
 import framework.utils.projects.remotes.follower as project_follower
 import framework.utils.projects.remotes.leader as project_leader
-from framework.utils.clients.iguazio.base import BaseAsyncClient, BaseClient
+from framework.utils.clients.platform_base import BaseAsyncClient, BaseClient
 
 _GROUP_TYPE_KEY = "@type"
 _GROUP_TYPE_VALUE = "type.googleapis.com/usergroup.Group"
@@ -95,6 +95,19 @@ EventActivation = typing.TypedDict(
 
 
 class Client(BaseClient, project_leader.Member):
+    # IG4 reads the orca_* config keys. The base class reads the deprecated iguazio_* ones, which IG3 still uses.
+    @property
+    def _api_url(self) -> str:
+        return mlrun.mlconf.orca_api_url
+
+    @property
+    def _api_ssl_verify(self) -> bool:
+        return mlrun.mlconf.orca_api_ssl_verify
+
+    @property
+    def _session_verification_endpoint(self) -> str:
+        return mlrun.mlconf.httpdb.authentication.orca.session_verification_endpoint
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._service_account_token_client = service_account_token.Client()
@@ -110,10 +123,10 @@ class Client(BaseClient, project_leader.Member):
             verbose=True,
         )
         self._poll_interval_seconds = humanfriendly.parse_timespan(
-            mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_interval
+            mlrun.mlconf.httpdb.projects.orca_project_states_poll_interval
         )
         self._poll_timeout_seconds = humanfriendly.parse_timespan(
-            mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_timeout
+            mlrun.mlconf.httpdb.projects.orca_project_states_poll_timeout
         )
 
     def refresh_access_tokens(
@@ -250,28 +263,28 @@ class Client(BaseClient, project_leader.Member):
             default_error_class=mlrun.errors.MLRunUnauthorizedError,
         )
 
-    def resolve_token_from_igz_yml(
+    def resolve_token_from_token_file(
         self,
-        igz_yml_content: str,
+        token_file_content: str,
         user_id: str,
         token_name: str | None = None,
     ) -> str:
         """
-        Resolve a token from igz.yml content and validate it against Orca.
+        Resolve a token from token file content and validate it against Orca.
 
         With a token name, that token is selected. Without one, the token named "default" is selected,
         else the first token. Only the selected token is validated, by refreshing it.
 
-        :param igz_yml_content: YAML content with tokens in igz.yml format.
+        :param token_file_content: YAML content with tokens in token file format.
         :param user_id: The user_id for error messages.
         :param token_name: Specific token to validate (strict mode), or None (auto-discovery).
         :return: The resolved token name.
         :raises MLRunNotFoundError: If no valid token found or validation fails.
         """
-        secret_tokens = (yaml.safe_load(igz_yml_content) or {}).get(
+        secret_tokens = (yaml.safe_load(token_file_content) or {}).get(
             "secretTokens"
         ) or []
-        resolved_name, token_value = self._select_igz_yml_token(
+        resolved_name, token_value = self._select_token_file_token(
             secret_tokens=secret_tokens, token_name=token_name, user_id=user_id
         )
         try:
@@ -671,7 +684,7 @@ class Client(BaseClient, project_leader.Member):
                 headers=clients_helpers.enrich_headers(headers=headers),
                 json=json_body,
                 timeout=clients_helpers.ORCA_REQUEST_TIMEOUT_SECONDS,
-                verify=mlrun.mlconf.iguazio_api_ssl_verify,
+                verify=self._api_ssl_verify,
                 allow_redirects=False,
             )
         except (
@@ -730,7 +743,7 @@ class Client(BaseClient, project_leader.Member):
             raise default_error_class(failure_message)
         return value
 
-    def _select_igz_yml_token(
+    def _select_token_file_token(
         self,
         secret_tokens: list[dict],
         token_name: str | None,
@@ -1019,7 +1032,7 @@ class AsyncClient(BaseAsyncClient, Client):
 # since this is a heavy operation (sending requests to API), and it's unlikely that the version
 # will change - only fetch it once
 def resolve_oris_version() -> str:
-    if not config.oris_version and config.iguazio_api_url:
+    if not config.oris_version and config.orca_api_url:
         try:
             config.oris_version = Client().get_oris_version()
         except Exception as exc:

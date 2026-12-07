@@ -569,11 +569,14 @@ class RemoteRuntime(KubeResource):
         self,
         authentication_mode: HTTPTriggerAuthenticationMode,
         authentication_creds: tuple[str, str] | None,
+        authentication_issuer: str | None = None,
     ):
-        """Validate ``authentication_mode`` and ``authentication_creds`` for the HTTP trigger.
+        """Validate ``authentication_mode``, ``authentication_creds`` and ``authentication_issuer``
+        for the HTTP trigger.
 
         :param authentication_mode: The requested authentication mode.
         :param authentication_creds: ``(username, password)`` tuple; required for ``basicAuth``.
+        :param authentication_issuer: Name of a project trusted issuer; required for ``external``.
         :raises MLRunInvalidArgumentError: when function-level authentication is disabled on the
             platform, the mode value is invalid, or the creds/mode combination is inconsistent.
         :raises MLRunIncompatibleVersionError: when Nuclio doesn't support function-level
@@ -601,6 +604,21 @@ class RemoteRuntime(KubeResource):
         elif authentication_creds is not None:
             raise mlrun.errors.MLRunInvalidArgumentError(
                 "authentication_creds must be provided only valid for 'basicAuth' mode"
+            )
+
+        if authentication_mode == HTTPTriggerAuthenticationMode.external:
+            if not validate_nuclio_version_compatibility("1.18.0"):
+                raise mlrun.errors.MLRunIncompatibleVersionError(
+                    "External HTTP trigger authentication is only supported on Nuclio "
+                    "1.18.0 and higher"
+                )
+            if not authentication_issuer:
+                raise mlrun.errors.MLRunInvalidArgumentError(
+                    "authentication_issuer is required for 'external' mode"
+                )
+        elif authentication_issuer is not None:
+            raise mlrun.errors.MLRunInvalidArgumentError(
+                "authentication_issuer is only valid for 'external' mode"
             )
 
     def _validate_triggers(self, spec):
@@ -727,6 +745,7 @@ class RemoteRuntime(KubeResource):
         async_spec: AsyncSpec | None = None,
         authentication_mode: HTTPTriggerAuthenticationMode | None = None,
         authentication_creds: tuple[str, str] | None = None,
+        authentication_issuer: str | None = None,
     ):
         """update/add nuclio HTTP trigger settings
 
@@ -759,10 +778,13 @@ class RemoteRuntime(KubeResource):
             feature flag ``httpdb.nuclio.function_authentication_enabled`` to be on and Nuclio 1.17.5
             or higher. Accepted values defined in
             :py:class:`~mlrun.common.schemas.HTTPTriggerAuthenticationMode`:
-            ``none``, ``api``, ``browser``, or ``basicAuth``.
+            ``none``, ``api``, ``browser``, ``basicAuth``, or ``external`` (requires Nuclio 1.18.0 or higher).
             Set on ``spec.triggers.<name>.attributes.authenticationMode`` in the Nuclio function spec.
         :param authentication_creds: ``(username, password)`` tuple — required when
             ``authentication_mode`` is ``basicAuth``, must be omitted for all other modes.
+        :param authentication_issuer: Name of one of the project's trusted issuers (see
+            :py:meth:`~mlrun.projects.MlrunProject.add_issuer`) — required when ``authentication_mode``
+            is ``external``, must be omitted for all other modes.
 
         :return: function object (self)
         """
@@ -770,6 +792,7 @@ class RemoteRuntime(KubeResource):
             self._validate_http_trigger_authentication(
                 authentication_mode=authentication_mode,
                 authentication_creds=authentication_creds,
+                authentication_issuer=authentication_issuer,
             )
 
         if self.disable_default_http_trigger:
@@ -842,6 +865,10 @@ class RemoteRuntime(KubeResource):
                 username, password = authentication_creds
                 trigger._struct["attributes"]["authentication"] = {
                     "basicAuth": {"username": username, "password": password}
+                }
+            elif authentication_mode == HTTPTriggerAuthenticationMode.external:
+                trigger._struct["attributes"]["authentication"] = {
+                    "external": {"issuer": authentication_issuer}
                 }
 
         self.add_trigger(trigger_name or "http", trigger)

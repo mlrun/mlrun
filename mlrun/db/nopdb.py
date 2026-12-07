@@ -581,6 +581,26 @@ class NopDB(RunDBInterface):
     ):
         pass
 
+    def store_trusted_issuer(
+        self,
+        project: str,
+        issuer: Union[mlrun.common.schemas.TrustedIssuer, dict],
+    ):
+        pass
+
+    def list_trusted_issuers(
+        self, project: str
+    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+        pass
+
+    def get_trusted_issuer(
+        self, project: str, name: str
+    ) -> mlrun.common.schemas.TrustedIssuerOut:
+        pass
+
+    def delete_trusted_issuer(self, project: str, name: str):
+        pass
+
     def create_model_endpoint(
         self,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,

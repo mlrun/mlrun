@@ -3804,6 +3804,80 @@ class HTTPRunDB(RunDBInterface):
             params=params,
         )
 
+    def store_trusted_issuer(
+        self,
+        project: str,
+        issuer: Union[mlrun.common.schemas.TrustedIssuer, dict],
+    ):
+        """Create or update (by name) a project trusted issuer - an external identity provider whose
+        tokens the project's functions accept.
+
+        :param project: The project name.
+        :param issuer: The issuer, as a :py:class:`~mlrun.common.schemas.TrustedIssuer` or an equivalent dict.
+            Example::
+
+                db.store_trusted_issuer(
+                    "project1",
+                    mlrun.common.schemas.TrustedIssuer(
+                        name="okta",
+                        issuer_url="https://example.okta.com",
+                        audiences=["my-audience"],
+                    ),
+                )
+        """
+        if isinstance(issuer, dict):
+            issuer = mlrun.common.schemas.TrustedIssuer(**issuer)
+        path = f"projects/{project}/trusted-issuers"
+        error_message = f"Failed storing trusted issuer {project}/{issuer.name}"
+        self.api_call(
+            mlrun.common.types.HTTPMethod.POST,
+            path,
+            error_message,
+            body=dict_to_json(issuer.dict(exclude_none=True)),
+        )
+
+    def list_trusted_issuers(
+        self, project: str
+    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+        """List the project's trusted issuers. Callers without full access to the project's trusted issuers
+        get the issuer names only.
+
+        :param project: The project name.
+        :return: The project's trusted issuers.
+        """
+        path = f"projects/{project}/trusted-issuers"
+        error_message = f"Failed listing trusted issuers of project {project}"
+        response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
+        return [
+            mlrun.common.schemas.TrustedIssuerOut(**issuer)
+            for issuer in response.json()
+        ]
+
+    def get_trusted_issuer(
+        self, project: str, name: str
+    ) -> mlrun.common.schemas.TrustedIssuerOut:
+        """Get a project trusted issuer. Callers without full access to the project's trusted issuers
+        get the issuer name only.
+
+        :param project: The project name.
+        :param name: The issuer name.
+        :return: The trusted issuer.
+        """
+        path = f"projects/{project}/trusted-issuers/{name}"
+        error_message = f"Failed getting trusted issuer {project}/{name}"
+        response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
+        return mlrun.common.schemas.TrustedIssuerOut(**response.json())
+
+    def delete_trusted_issuer(self, project: str, name: str):
+        """Delete a project trusted issuer. Deleting an issuer that doesn't exist is not an error.
+
+        :param project: The project name.
+        :param name: The issuer name.
+        """
+        path = f"projects/{project}/trusted-issuers/{name}"
+        error_message = f"Failed deleting trusted issuer {project}/{name}"
+        self.api_call(mlrun.common.types.HTTPMethod.DELETE, path, error_message)
+
     def get_model_endpoint_monitoring_metrics(
         self,
         project: str,

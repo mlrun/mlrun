@@ -1014,6 +1014,26 @@ class SQLRunDB(RunDBInterface):
     ):
         raise NotImplementedError()
 
+    def store_trusted_issuer(
+        self,
+        project: str,
+        issuer: Union[mlrun.common.schemas.TrustedIssuer, dict],
+    ):
+        raise NotImplementedError()
+
+    def list_trusted_issuers(
+        self, project: str
+    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+        raise NotImplementedError()
+
+    def get_trusted_issuer(
+        self, project: str, name: str
+    ) -> mlrun.common.schemas.TrustedIssuerOut:
+        raise NotImplementedError()
+
+    def delete_trusted_issuer(self, project: str, name: str):
+        raise NotImplementedError()
+
     def create_model_endpoint(
         self,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,

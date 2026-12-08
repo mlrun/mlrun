@@ -2,7 +2,7 @@
 # Change log
 
 The change log lists updates per version, open issues, limitations, and deprecations.
-- [v1.13.0](#v1-13-0)
+- [v1.13.1](#v1-13-1) | [v1.13.0](#v1-13-0)
 - [v1.12.1](v1-12-1) | [v1.12.0](#v1-12-0)
 - [v1.11.0](#v1110)
 - [v1.10.4](v1-10-4) | [v1.10.3](#v1103) | [v1.10.2](#v1102) | [v1.10.1](#v1101) | [v1.10.0](#v1100)
@@ -26,6 +26,16 @@ Upgrading these MLRun dependencies spans several releases.  The upgrades are com
 - Pydantic: from version 1 to 2.
 
 See a full description of KFP, Python, and the workflow engines in {ref}`local-remote`. Specific changes are listed under the relevant versions.
+
+(v1-13-1)=
+## v1.13.1 (December 2026)
+
+| ID    |Description                                                                 |
+|-------|----------------------------------------------------------------------------|
+|ML-13203|The project members tab now shows the group's name when a group is a project member.|
+|NA|Project roles that are granted through a group are now matched by group ID (and not group name).|
+|ML-13205|When MLRun is embedded in ORIS, navigating from any /projects page to an ORIS-owned route now goes to the target route (for example `/ home`), and MLRun unmounts.|
+
 
 (v1-13-0)=
 ## v1.13.0 (October 2026)

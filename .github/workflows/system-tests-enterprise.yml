@@ -672,4 +672,34 @@ jobs:
         MLRUN_SYSTEM_TESTS_COMPONENT="${{ matrix.test_component }}" \
         MLRUN_SYSTEM_TESTS_BRANCH="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunBranch }}" \
         MLRUN_SYSTEM_TESTS_COMMIT="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunCommit }}" \
+        MLRUN_SYSTEM_TESTS_REPORT_PATH="$GITHUB_WORKSPACE/system-tests-report.eml" \
           make test-system
+
+    - name: Notify Slack via SMTP
+      if: ${{ !cancelled() && hashFiles('system-tests-report.eml') != '' }}
+      continue-on-error: true
+      env:
+        SMTP_HOST: ${{ secrets.SMTP_HOST }}
+        SMTP_PORT: ${{ secrets.SMTP_PORT }}
+        SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        SMTP_FROM: ${{ secrets.SMTP_FROM }}
+        SMTP_TO: ${{ secrets.SYSTEM_TESTS_SLACK_EMAIL }}
+      run: |
+        if [ -z "$SMTP_HOST" ] || [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$SMTP_FROM" ] || [ -z "$SMTP_TO" ]; then
+          echo "SMTP secrets not configured, skipping email notification"
+          exit 0
+        fi
+
+        SMTP_PORT="${SMTP_PORT:-587}"
+        DATE=$(date -Ru)
+        {
+          printf 'From: %s\r\nTo: %s\r\nDate: %s\r\n' "$SMTP_FROM" "$SMTP_TO" "$DATE"
+          cat "$GITHUB_WORKSPACE/system-tests-report.eml"
+        } | curl -sS --ssl-reqd \
+          --connect-timeout 15 --max-time 30 \
+          --url "smtp://${SMTP_HOST}:${SMTP_PORT}" \
+          --user "${SMTP_USERNAME}:${SMTP_PASSWORD}" \
+          --mail-from "$SMTP_FROM" \
+          --mail-rcpt "$SMTP_TO" \
+          --upload-file -

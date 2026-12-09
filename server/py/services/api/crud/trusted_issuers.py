@@ -15,8 +15,6 @@
 import json
 import urllib.parse
 
-import kubernetes.client
-
 import mlrun.common.constants as mlrun_constants
 import mlrun.common.schemas
 import mlrun.errors
@@ -40,10 +38,12 @@ class TrustedIssuers(
         self._validate_issuer(issuer)
         mlrun.utils.helpers.run_with_retry(
             retry_count=CONFLICT_RETRY_COUNT,
-            func=self._store_issuer,
+            func=framework.utils.singletons.k8s.get_k8s_helper().store_configmap_keys,
             retry_on_exceptions=mlrun.errors.MLRunConflictError,
-            project=project,
-            issuer=issuer,
+            name=self._get_configmap_name(project),
+            data={issuer.name: self._serialize_issuer(issuer)},
+            # The project label lets project deletion remove it with the project's other ConfigMaps.
+            labels={mlrun_constants.MLRunInternalLabels.project: project},
         )
 
     def list_trusted_issuers(
@@ -77,72 +77,21 @@ class TrustedIssuers(
     ):
         mlrun.utils.helpers.run_with_retry(
             retry_count=CONFLICT_RETRY_COUNT,
-            func=self._delete_issuer,
+            func=framework.utils.singletons.k8s.get_k8s_helper().delete_configmap_keys,
             retry_on_exceptions=mlrun.errors.MLRunConflictError,
-            project=project,
-            name=name,
+            name=self._get_configmap_name(project),
+            keys=[name],
+            # No issuers left, so the empty ConfigMap is deleted.
+            delete_if_empty=True,
         )
-
-    def _store_issuer(self, project: str, issuer: mlrun.common.schemas.TrustedIssuer):
-        k8s_helper = framework.utils.singletons.k8s.get_k8s_helper()
-        configmap_name = self._get_configmap_name(project)
-        stored_issuer = {issuer.name: self._serialize_issuer(issuer)}
-        configmap = k8s_helper.read_configmap(configmap_name)
-        if configmap is None:
-            k8s_helper.create_configmap(
-                body=kubernetes.client.V1ConfigMap(
-                    metadata=kubernetes.client.V1ObjectMeta(
-                        name=configmap_name,
-                        # The project label lets project deletion remove it with the project's other ConfigMaps.
-                        labels={mlrun_constants.MLRunInternalLabels.project: project},
-                    ),
-                    data=stored_issuer,
-                )
-            )
-            return
-
-        # Replacing the object that was read keeps its resourceVersion, so a concurrent write fails with a conflict.
-        configmap.data = {**(configmap.data or {}), **stored_issuer}
-        k8s_helper.replace_configmap(configmap_name, configmap)
-
-    def _delete_issuer(self, project: str, name: str):
-        k8s_helper = framework.utils.singletons.k8s.get_k8s_helper()
-        configmap_name = self._get_configmap_name(project)
-        configmap = k8s_helper.read_configmap(configmap_name)
-        if configmap is None or name not in (configmap.data or {}):
-            return
-
-        remaining_issuers = {
-            issuer_name: issuer
-            for issuer_name, issuer in configmap.data.items()
-            if issuer_name != name
-        }
-        try:
-            if remaining_issuers:
-                configmap.data = remaining_issuers
-                k8s_helper.replace_configmap(configmap_name, configmap)
-                return
-
-            # No issuers left, so delete the empty ConfigMap. The preconditions make a concurrent addition
-            # fail with a conflict instead of being deleted.
-            k8s_helper.delete_configmap(
-                configmap_name,
-                body=kubernetes.client.V1DeleteOptions(
-                    preconditions=kubernetes.client.V1Preconditions(
-                        resource_version=configmap.metadata.resource_version,
-                        uid=configmap.metadata.uid,
-                    )
-                ),
-            )
-        except mlrun.errors.MLRunNotFoundError:
-            # The ConfigMap was deleted concurrently, which is the outcome that was asked for.
-            return
 
     def _read_stored_issuers(self, project: str) -> dict[str, str]:
-        configmap = framework.utils.singletons.k8s.get_k8s_helper().read_configmap(
-            self._get_configmap_name(project)
+        return (
+            framework.utils.singletons.k8s.get_k8s_helper().read_configmap_data(
+                self._get_configmap_name(project)
+            )
+            or {}
         )
-        return (configmap.data if configmap else None) or {}
 
     @staticmethod
     def _get_configmap_name(project: str) -> str:

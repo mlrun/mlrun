@@ -54,7 +54,7 @@ async def store_trusted_issuer(
 
 @router.get(
     "/projects/{project}/trusted-issuers",
-    response_model=list[mlrun.common.schemas.TrustedIssuerOut],
+    response_model=list[mlrun.common.schemas.TrustedIssuer],
 )
 async def list_trusted_issuers(
     project: str,
@@ -79,7 +79,7 @@ async def list_trusted_issuers(
 
 @router.get(
     "/projects/{project}/trusted-issuers/{name}",
-    response_model=mlrun.common.schemas.TrustedIssuerOut,
+    response_model=mlrun.common.schemas.TrustedIssuer,
 )
 async def get_trusted_issuer(
     project: str,

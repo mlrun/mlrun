@@ -41,7 +41,7 @@ class TrustedIssuers(
         self,
         project: str,
         full_access: bool = False,
-    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
         stored_issuers = self._read_stored_issuers(project)
         return [
             self._to_issuer_out(name, stored_issuers[name], full_access)
@@ -53,7 +53,7 @@ class TrustedIssuers(
         project: str,
         name: str,
         full_access: bool = False,
-    ) -> mlrun.common.schemas.TrustedIssuerOut:
+    ) -> mlrun.common.schemas.TrustedIssuer:
         stored_issuer = self._read_stored_issuers(project).get(name)
         if stored_issuer is None:
             raise mlrun.errors.MLRunNotFoundError(
@@ -82,12 +82,12 @@ class TrustedIssuers(
     @staticmethod
     def _to_issuer_out(
         name: str, stored_issuer: str, full_access: bool
-    ) -> mlrun.common.schemas.TrustedIssuerOut:
+    ) -> mlrun.common.schemas.TrustedIssuer:
         if not full_access:
-            return mlrun.common.schemas.TrustedIssuerOut(name=name)
+            return mlrun.common.schemas.TrustedIssuer(name=name)
         issuer = json.loads(stored_issuer)
         issuer["name"] = issuer.pop("issuer_name", name)
-        return mlrun.common.schemas.TrustedIssuerOut.model_validate(issuer)
+        return mlrun.common.schemas.TrustedIssuer.model_validate(issuer)
 
     @staticmethod
     def _serialize_issuer(issuer: mlrun.common.schemas.TrustedIssuer) -> str:
@@ -106,6 +106,10 @@ class TrustedIssuers(
             issuer.name,
             mlrun.utils.regex.dns_1123_subdomain,
         )
+        if not issuer.issuer_url:
+            raise mlrun.errors.MLRunInvalidArgumentError(
+                "Trusted issuer issuer_url is required"
+            )
         self._validate_https_url("issuer_url", issuer.issuer_url)
         # jwks_url, audiences and identity_claim are optional: unset (None or empty) is valid.
         if issuer.jwks_url:

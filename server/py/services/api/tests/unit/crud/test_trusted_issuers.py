@@ -85,9 +85,7 @@ def test_stored_issuer_round_trip(k8s_helper, issuer_kwargs):
             PROJECT, full_access=True
         )[0],
     ):
-        assert issuer_out == mlrun.common.schemas.TrustedIssuerOut(
-            **issuer.model_dump()
-        )
+        assert issuer_out == mlrun.common.schemas.TrustedIssuer(**issuer.model_dump())
 
 
 @pytest.mark.parametrize(
@@ -99,6 +97,8 @@ def test_stored_issuer_round_trip(k8s_helper, issuer_kwargs):
         {"name": "under_score"},
         {"name": ".."},
         {"name": "a" * 254},
+        {"issuer_url": None},
+        {"issuer_url": ""},
         {"issuer_url": "http://insecure.example.com"},
         {"issuer_url": "https://"},
         {"issuer_url": "https://["},
@@ -160,8 +160,8 @@ def test_list_trusted_issuers_names_only_without_full_access(k8s_helper):
     issuers = services.api.crud.TrustedIssuers().list_trusted_issuers(PROJECT)
 
     assert issuers == [
-        mlrun.common.schemas.TrustedIssuerOut(name="a"),
-        mlrun.common.schemas.TrustedIssuerOut(name="b"),
+        mlrun.common.schemas.TrustedIssuer(name="a"),
+        mlrun.common.schemas.TrustedIssuer(name="b"),
     ]
 
 
@@ -175,7 +175,7 @@ def test_list_trusted_issuers_full_access(k8s_helper):
     )
 
     assert issuers == [
-        mlrun.common.schemas.TrustedIssuerOut(
+        mlrun.common.schemas.TrustedIssuer(
             name="a", issuer_url="https://a.example.com", audiences=["aud"]
         )
     ]
@@ -194,7 +194,7 @@ def test_get_trusted_issuer(k8s_helper):
 
     assert services.api.crud.TrustedIssuers().get_trusted_issuer(
         PROJECT, "a", full_access=True
-    ) == mlrun.common.schemas.TrustedIssuerOut(
+    ) == mlrun.common.schemas.TrustedIssuer(
         name="a", issuer_url="https://a.example.com"
     )
     with pytest.raises(mlrun.errors.MLRunNotFoundError):
@@ -208,7 +208,19 @@ def test_get_trusted_issuer_names_only_without_full_access(k8s_helper):
 
     assert services.api.crud.TrustedIssuers().get_trusted_issuer(
         PROJECT, "a"
-    ) == mlrun.common.schemas.TrustedIssuerOut(name="a")
+    ) == mlrun.common.schemas.TrustedIssuer(name="a")
+
+
+def test_get_trusted_issuer_without_stored_name_falls_back_to_key(k8s_helper):
+    k8s_helper.get_project_trusted_issuers.return_value = {
+        "a": json.dumps({"issuer_url": "https://a.example.com"})
+    }
+
+    assert services.api.crud.TrustedIssuers().get_trusted_issuer(
+        PROJECT, "a", full_access=True
+    ) == mlrun.common.schemas.TrustedIssuer(
+        name="a", issuer_url="https://a.example.com"
+    )
 
 
 def test_delete_trusted_issuer(k8s_helper):

@@ -103,7 +103,7 @@ def test_get_trusted_issuer_full_access_by_permission(
     with unittest.mock.patch.object(
         services.api.crud.TrustedIssuers,
         "get_trusted_issuer",
-        return_value=mlrun.common.schemas.TrustedIssuerOut(name="okta"),
+        return_value=mlrun.common.schemas.TrustedIssuer(name="okta"),
     ) as get_call:
         response = client.get(f"{ISSUERS_PATH}/okta")
     assert response.status_code == HTTPStatus.OK.value
@@ -260,7 +260,7 @@ def test_list_trusted_issuers_full_access_by_permission(
     with unittest.mock.patch.object(
         services.api.crud.TrustedIssuers,
         "list_trusted_issuers",
-        return_value=[mlrun.common.schemas.TrustedIssuerOut(name="okta")],
+        return_value=[mlrun.common.schemas.TrustedIssuer(name="okta")],
     ) as list_call:
         response = client.get(ISSUERS_PATH)
     assert response.status_code == HTTPStatus.OK.value

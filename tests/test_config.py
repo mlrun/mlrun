@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -1173,6 +1174,202 @@ def test_importing_mlrun_with_a_deprecated_key_set():
             [sys.executable, "-c", f"import {module}"], capture_output=True, env=env
         )
         assert out.returncode == 0, out.stderr.decode()
+
+
+@pytest.mark.parametrize(
+    "dsn, password",
+    [
+        (
+            "postgresql+psycopg2://mlrun:S3cr3t@mlrun-db:5432/mlrun",  # ggignore
+            "S3cr3t",
+        ),
+        ("mysql+pymysql://mlrun:S3cr3t@mlrun-db:3306/mlrun", "S3cr3t"),  # ggignore
+        (
+            "postgresql://mlrun:p@ss/w:rd#1@mlrun-db:5432/mlrun",  # ggignore
+            "p@ss/w:rd#1",
+        ),
+        ("postgresql://mlrun:a%40b@mlrun-db:5432/mlrun", "a%40b"),  # ggignore
+        ("postgresql://:S3cr3t@mlrun-db:5432/mlrun", "S3cr3t"),  # ggignore
+    ],
+)
+def test_dump_yaml_redacts_dsn_password(config, dsn, password):
+    config.httpdb.dsn = dsn
+    dumped = config.dump_yaml()
+    assert password not in dumped
+    assert "mlrun-db" in dumped
+    assert "***" in dumped
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "sqlite:///db/mlrun.db?check_same_thread=false",
+        "postgresql://mlrun@mlrun-db:5432/mlrun",
+    ],
+)
+def test_dump_yaml_keeps_dsn_without_password(config, dsn):
+    config.httpdb.dsn = dsn
+    assert dsn in config.dump_yaml()
+
+
+def test_dump_yaml_redacts_sensitive_keys(config):
+    sentinel = "sentinel-value-123"
+    config.httpdb.password = sentinel
+    config.httpdb.token = sentinel
+    config.httpdb.authentication.basic.password = sentinel
+    config.httpdb.authentication.bearer.token = sentinel
+    config.httpdb.projects.iguazio_access_key = sentinel
+    config.events.access_key = sentinel
+    config.secret_stores.vault.user_token = sentinel
+
+    dumped = config.dump_yaml()
+
+    assert sentinel not in dumped
+    assert yaml.unsafe_load(dumped)["httpdb"]["token"] == "***"
+    assert yaml.unsafe_load(dumped)["secret_stores"]["vault"]["user_token"] == "***"
+
+
+def test_dump_yaml_redacts_url_user_info_and_query_params(config):
+    config.nuclio_dashboard_url = "https://user:pw123@dashboard:8070"  # ggignore
+    config.redis.url = "redis://:pw456@redis:6379"  # ggignore
+    config.kfp_url = "https://kfp/api?password=pw789&sslmode=require"  # ggignore
+
+    dumped = yaml.unsafe_load(config.dump_yaml())
+
+    assert dumped["nuclio_dashboard_url"] == "https://user:***@dashboard:8070"
+    assert dumped["redis"]["url"] == "redis://:***@redis:6379"
+    assert dumped["kfp_url"] == "https://kfp/api?password=***&sslmode=require"
+
+
+def test_dump_yaml_redacts_env_populated_values(config):
+    env = {
+        "MLRUN_HTTPDB__DSN": "postgresql://mlrun:EnvS3cr3t@mlrun-db:5432/mlrun",  # ggignore
+        "MLRUN_HTTPDB__TOKEN": "env-token-value",
+    }
+    with patch_env(env):
+        mlrun.config._do_populate()
+    dumped = config.dump_yaml()
+    assert "EnvS3cr3t" not in dumped
+    assert "env-token-value" not in dumped
+
+
+def test_dump_yaml_keeps_non_sensitive_values(config):
+    dumped = yaml.unsafe_load(config.dump_yaml())
+
+    assert dumped["httpdb"]["port"] == 8080
+    assert dumped["auth_with_oauth_token"]["runtime_token_refresh_timeout"] == 120
+    assert dumped["secret_stores"]["vault"]["token_ttl"] == 180000
+    assert dumped["secret_stores"]["kubernetes"]["project_secret_name"] == (
+        "mlrun-project-secrets-{project}"
+    )
+
+
+def test_dump_yaml_keeps_empty_sensitive_values(config):
+    config.httpdb.password = ""
+    config.httpdb.token = None
+    dumped = yaml.unsafe_load(config.dump_yaml())
+    assert dumped["httpdb"]["password"] == ""
+    assert dumped["httpdb"]["token"] is None
+
+
+def test_dump_yaml_keeps_structure(config):
+    config.httpdb.dsn = "postgresql://mlrun:S3cr3t@mlrun-db:5432/mlrun"  # ggignore
+    config.httpdb.token = "sentinel"
+    redacted = yaml.unsafe_load(config.dump_yaml())
+    raw = yaml.unsafe_load(config.dump_yaml(redact=False))
+
+    diff = deepdiff.DeepDiff(raw, redacted)
+    assert not {"dictionary_item_added", "dictionary_item_removed"} & set(diff)
+    assert set(diff["values_changed"]) == {
+        "root['httpdb']['dsn']",
+        "root['httpdb']['token']",
+    }
+
+
+def test_dump_yaml_does_not_modify_config(config):
+    dsn = "postgresql://mlrun:S3cr3t@mlrun-db:5432/mlrun"  # ggignore
+    config.httpdb.dsn = dsn
+    config.dump_yaml()
+    assert config.httpdb.dsn == dsn
+
+
+def test_dump_yaml_without_redaction(config):
+    config.httpdb.dsn = "postgresql://mlrun:S3cr3t@mlrun-db:5432/mlrun"  # ggignore
+    assert "S3cr3t" in config.dump_yaml(redact=False)
+
+
+def test_dump_yaml_writes_redacted_output_to_stream(config):
+    config.httpdb.dsn = "postgresql://mlrun:S3cr3t@mlrun-db:5432/mlrun"  # ggignore
+    stream = io.StringIO()
+    assert config.dump_yaml(stream) is None
+    assert "S3cr3t" not in stream.getvalue()
+    assert "mlrun-db" in stream.getvalue()
+
+
+def test_config_repr_redacts_sensitive_values(config):
+    config.httpdb.dsn = "postgresql://mlrun:S3cr3t@mlrun-db:5432/mlrun"  # ggignore
+    config.httpdb.token = "sentinel"
+    representation = repr(config)
+    assert "S3cr3t" not in representation
+    assert "sentinel" not in representation
+
+
+def test_dump_yaml_redacts_non_scalar_values_under_sensitive_keys():
+    config = mlrun.config.Config({"token": ["a", "b"], "password": {"nested": "v"}})
+    dumped = yaml.safe_load(config.dump_yaml())
+    assert dumped == {"token": "***", "password": "***"}
+
+
+@pytest.mark.parametrize(
+    "key", ["sasl_pwd", "authorization", "api_key", "private_key", "Password"]
+)
+def test_dump_yaml_redacts_sensitive_key_variants(key):
+    config = mlrun.config.Config({"section": {key: "sentinel"}})
+    assert yaml.safe_load(config.dump_yaml()) == {"section": {key: "***"}}
+
+
+def test_dump_yaml_keeps_names_of_secrets():
+    config = mlrun.config.Config(
+        {
+            "docker_registry_secret": "registry-secret",
+            "pip_ca_secret_key": "ca.crt",
+            "auth_with_oauth_token": {"token_file": "/tmp/t"},
+        }
+    )
+    assert yaml.safe_load(config.dump_yaml()) == yaml.safe_load(
+        config.dump_yaml(redact=False)
+    )
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        (
+            "mysql://mlrun:pa?ss@db:3306/mlrun",  # ggignore
+            "mysql://mlrun:***@db:3306/mlrun",
+        ),
+        ("postgresql://u:pw@h/db?x=y@z", "postgresql://u:***@z"),  # ggignore
+        ("https://h/path/a:b", "https://h/path/a:b"),
+        ("https://user@h:80/a", "https://user@h:80/a"),
+        ("not a url: a@b", "not a url: a@b"),
+    ],
+)
+def test_dump_yaml_url_user_info_redaction(url, expected):
+    config = mlrun.config.Config({"some_url": url})
+    assert yaml.safe_load(config.dump_yaml()) == {"some_url": expected}
+
+
+def test_dump_yaml_keeps_tuples():
+    config = mlrun.config.Config(
+        {
+            "ports": (80, "https://u:pw@h"),  # ggignore
+            "items": [1, 2],
+        }
+    )
+    dumped = yaml.unsafe_load(config.dump_yaml())
+    assert dumped == {"ports": (80, "https://u:***@h"), "items": [1, 2]}
+    assert isinstance(dumped["ports"], tuple)
+    assert isinstance(dumped["items"], list)
 
 
 def _exec_mlrun(cmd, cwd=None):

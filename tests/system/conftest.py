@@ -14,7 +14,11 @@
 
 import collections
 import dataclasses
+import email.message
+import email.utils
 import os
+import smtplib
+import ssl
 import time
 
 import humanfriendly
@@ -106,6 +110,17 @@ def pytest_runtest_makereport(item: Function, call: CallInfo) -> TestReport:
 
 
 _MAX_REPORTED_NOT_PASSED_TESTS = 10
+_SMTP_TIMEOUT_SECONDS = 30
+
+
+@dataclasses.dataclass
+class SmtpConfig:
+    host: str
+    port: int
+    username: str
+    password: str
+    sender: str
+    recipient: str
 
 
 @dataclasses.dataclass
@@ -124,18 +139,18 @@ class SessionSummary:
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
     slack_url = os.getenv("MLRUN_SYSTEM_TESTS_SLACK_WEBHOOK_URL")
-    report_path = os.getenv("MLRUN_SYSTEM_TESTS_REPORT_PATH")
-    if not slack_url and not report_path:
+    smtp_config = _load_smtp_config()
+    if not slack_url and not smtp_config:
         return
 
     summary = _build_session_summary(session=session, exitstatus=exitstatus)
 
-    # write the report first, so a slack failure doesn't prevent it
-    if report_path:
+    # send the email first, so a slack failure doesn't prevent it
+    if smtp_config:
         try:
-            write_session_report(summary=summary, report_path=report_path)
-        except OSError as exc:
-            print(f"Failed to write system tests report to {report_path}: {exc}")
+            send_report_session_finish_email(summary=summary, smtp_config=smtp_config)
+        except (OSError, smtplib.SMTPException) as exc:
+            print(f"Failed to send system tests email report: {exc}")
 
     if slack_url:
         post_report_session_finish_to_slack(
@@ -167,7 +182,7 @@ def post_report_session_finish_to_slack(
     res.raise_for_status()
 
 
-def write_session_report(summary: SessionSummary, report_path: str):
+def send_report_session_finish_email(summary: SessionSummary, smtp_config: SmtpConfig):
     if summary.succeeded:
         result = f"passed ({summary.total_executed_tests} tests)"
     else:
@@ -181,25 +196,43 @@ def write_session_report(summary: SessionSummary, report_path: str):
     subject += f": {result}"
     subject = subject.replace("\r", " ").replace("\n", " ")
 
-    message = f"{summary.title}\n{summary.session_info}"
+    body = f"{summary.title}\n{summary.session_info}"
     if summary.not_passed_tests:
-        message += "\n\nTests that did not pass:"
+        body += "\n\nTests that did not pass:"
         for node_id, outcome in summary.not_passed_tests:
-            message += f"\n{node_id} - {outcome.capitalize()}"
+            body += f"\n{node_id} - {outcome.capitalize()}"
         remaining = summary.total_not_passed_tests - len(summary.not_passed_tests)
         if remaining > 0:
-            message += f"\n... and {remaining} more"
+            body += f"\n... and {remaining} more"
 
-    # RFC 5322 headers + body fragment; From/To/Date are prepended when sending
-    body = message.replace("\r\n", "\n").replace("\n", "\r\n")
-    content = (
-        f"Subject: {subject}\r\n"
-        f"Content-Type: text/plain; charset=UTF-8\r\n"
-        f"\r\n"
-        f"{body}\r\n"
-    )
-    with open(report_path, "w", encoding="utf-8", newline="") as report_file:
-        report_file.write(content)
+    message = email.message.EmailMessage()
+    message["From"] = smtp_config.sender
+    message["To"] = smtp_config.recipient
+    message["Date"] = email.utils.formatdate(usegmt=True)
+    message["Subject"] = subject
+    message.set_content(body, charset="utf-8")
+
+    ssl_context = ssl.create_default_context()
+    if smtp_config.port == 465:
+        with smtplib.SMTP_SSL(
+            host=smtp_config.host,
+            port=smtp_config.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
+            context=ssl_context,
+        ) as server:
+            server.login(user=smtp_config.username, password=smtp_config.password)
+            server.send_message(msg=message)
+    else:
+        with smtplib.SMTP(
+            host=smtp_config.host,
+            port=smtp_config.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
+        ) as server:
+            server.ehlo()
+            server.starttls(context=ssl_context)
+            server.ehlo()
+            server.login(user=smtp_config.username, password=smtp_config.password)
+            server.send_message(msg=message)
 
 
 def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
@@ -225,6 +258,39 @@ def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
     }
     res = requests.post(slack_webhook_url, json=data)
     res.raise_for_status()
+
+
+def _load_smtp_config() -> SmtpConfig | None:
+    required_vars = {
+        "host": "MLRUN_SYSTEM_TESTS_SMTP_HOST",
+        "username": "MLRUN_SYSTEM_TESTS_SMTP_USERNAME",
+        "password": "MLRUN_SYSTEM_TESTS_SMTP_PASSWORD",
+        "sender": "MLRUN_SYSTEM_TESTS_SMTP_FROM",
+        "recipient": "MLRUN_SYSTEM_TESTS_SMTP_TO",
+    }
+    values = {field: os.getenv(env_var, "") for field, env_var in required_vars.items()}
+    if not any(values.values()):
+        return None
+
+    missing = [env_var for field, env_var in required_vars.items() if not values[field]]
+    if missing:
+        print(
+            "Skipping system tests email report; missing SMTP environment variables: "
+            f"{', '.join(missing)}"
+        )
+        return None
+
+    raw_port = os.getenv("MLRUN_SYSTEM_TESTS_SMTP_PORT") or "587"
+    try:
+        port = int(raw_port)
+    except ValueError:
+        print(
+            "Skipping system tests email report; invalid MLRUN_SYSTEM_TESTS_SMTP_PORT: "
+            f"{raw_port!r}"
+        )
+        return None
+
+    return SmtpConfig(port=port, **values)
 
 
 def _build_session_summary(

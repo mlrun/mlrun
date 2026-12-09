@@ -660,11 +660,16 @@ jobs:
           make install-requirements install-complete-requirements update-version-file
 
     - name: Run System Tests
-      id: run-system-tests
       env:
         LATEST_SYSTEM_TEST_DATA_CLUSTER_IP: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_IP }}
         LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME }}
         LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_PASSWORD: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_PASSWORD }}
+        MLRUN_SYSTEM_TESTS_SMTP_HOST: ${{ secrets.SMTP_HOST }}
+        MLRUN_SYSTEM_TESTS_SMTP_PORT: ${{ secrets.SMTP_PORT }}
+        MLRUN_SYSTEM_TESTS_SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+        MLRUN_SYSTEM_TESTS_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        MLRUN_SYSTEM_TESTS_SMTP_FROM: ${{ secrets.SMTP_FROM }}
+        MLRUN_SYSTEM_TESTS_SMTP_TO: ${{ secrets.SYSTEM_TESTS_SLACK_EMAIL }}
       run: |
         . venv/bin/activate
         MLRUN_SYSTEM_TESTS_GITHUB_RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
@@ -673,36 +678,4 @@ jobs:
         MLRUN_SYSTEM_TESTS_COMPONENT="${{ matrix.test_component }}" \
         MLRUN_SYSTEM_TESTS_BRANCH="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunBranch }}" \
         MLRUN_SYSTEM_TESTS_COMMIT="${{ needs.prepare-system-tests-enterprise-ci.outputs.mlrunCommit }}" \
-        MLRUN_SYSTEM_TESTS_REPORT_PATH="$GITHUB_WORKSPACE/system-tests-report.eml" \
           make test-system
-
-    - name: Notify Slack via SMTP
-      if: ${{ !cancelled() && (steps.run-system-tests.outcome == 'success' || steps.run-system-tests.outcome == 'failure') && hashFiles('system-tests-report.eml') != '' }}
-      continue-on-error: true
-      env:
-        SMTP_HOST: ${{ secrets.SMTP_HOST }}
-        SMTP_PORT: ${{ secrets.SMTP_PORT }}
-        SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
-        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-        SMTP_FROM: ${{ secrets.SMTP_FROM }}
-        SMTP_TO: ${{ secrets.SYSTEM_TESTS_SLACK_EMAIL }}
-      run: |
-        trap 'rm -f "$GITHUB_WORKSPACE/system-tests-report.eml"' EXIT
-
-        if [ -z "$SMTP_HOST" ] || [ -z "$SMTP_USERNAME" ] || [ -z "$SMTP_PASSWORD" ] || [ -z "$SMTP_FROM" ] || [ -z "$SMTP_TO" ]; then
-          echo "SMTP secrets not configured, skipping email notification"
-          exit 0
-        fi
-
-        SMTP_PORT="${SMTP_PORT:-587}"
-        DATE=$(date -Ru)
-        {
-          printf 'From: %s\r\nTo: %s\r\nDate: %s\r\n' "$SMTP_FROM" "$SMTP_TO" "$DATE"
-          cat "$GITHUB_WORKSPACE/system-tests-report.eml"
-        } | curl -sS --ssl-reqd \
-          --connect-timeout 15 --max-time 30 \
-          --url "smtp://${SMTP_HOST}:${SMTP_PORT}" \
-          --user "${SMTP_USERNAME}:${SMTP_PASSWORD}" \
-          --mail-from "$SMTP_FROM" \
-          --mail-rcpt "$SMTP_TO" \
-          --upload-file -

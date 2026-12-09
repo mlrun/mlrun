@@ -68,6 +68,7 @@ class AuthorizationResourceTypes(mlrun.common.types.StrEnum):
     project_summaries = "project-summaries"
     project_owner = "project-owner"
     tokens = "tokens"
+    trusted_issuer = "trusted-issuer"
 
     def to_resource_string(
         self,
@@ -110,6 +111,7 @@ class AuthorizationResourceTypes(mlrun.common.types.StrEnum):
             AuthorizationResourceTypes.api_gateway: "/projects/{project_name}/api-gateways/{resource_name}",
             AuthorizationResourceTypes.project_owner: "/projects/{project_name}/owner",
             AuthorizationResourceTypes.tokens: "/user_secrets/tokens",
+            AuthorizationResourceTypes.trusted_issuer: "/projects/{project_name}/trusted-issuers",
         }[self].format(project_name=project_name, resource_name=resource_name)
 
 

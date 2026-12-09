@@ -201,6 +201,7 @@ from .project import (
     ProjectStatus,
     ProjectSummariesOutput,
     ProjectSummary,
+    TrustedIssuer,
 )
 from .regex import RegexMatchModes
 from .runs import RunIdentifier

@@ -1192,6 +1192,7 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
         namespace: str = "",
         raise_on_error=True,
         grace_period_seconds: int | None = None,
+        body: client.V1DeleteOptions | None = None,
     ):
         namespace = self.resolve_namespace(namespace)
 
@@ -1200,6 +1201,7 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
                 name=name,
                 namespace=namespace,
                 grace_period_seconds=grace_period_seconds,
+                body=body,
                 _request_timeout=self._resolve_k8s_timeout(),
             )
         except k8s_client_rest.ApiException as exc:
@@ -1234,6 +1236,114 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
             label_selector=label_selector,
             _request_timeout=self._resolve_k8s_timeout(K8S_TIMEOUT_LIST),
         )
+
+    @raise_for_status_code
+    def read_configmap(
+        self,
+        name: str,
+        namespace: str = "",
+    ) -> client.V1ConfigMap | None:
+        """Return the ConfigMap, or None when it does not exist."""
+        try:
+            return self.v1api.read_namespaced_config_map(
+                name,
+                self.resolve_namespace(namespace),
+                _request_timeout=self._resolve_k8s_timeout(),
+            )
+        except k8s_client_rest.ApiException as exc:
+            if exc.status == http.HTTPStatus.NOT_FOUND.value:
+                return None
+            raise
+
+    @raise_for_status_code
+    def replace_configmap(
+        self,
+        name: str,
+        body: client.V1ConfigMap,
+        namespace: str = "",
+    ):
+        """Replace the ConfigMap, failing with a conflict when its resourceVersion is stale."""
+        return self.v1api.replace_namespaced_config_map(
+            name,
+            namespace=self.resolve_namespace(namespace),
+            body=body,
+            _request_timeout=self._resolve_k8s_timeout(),
+        )
+
+    def read_configmap_data(
+        self, name: str, namespace: str = ""
+    ) -> dict[str, str] | None:
+        """Return the ConfigMap's data, or None when it does not exist."""
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None:
+            return None
+        return configmap.data or {}
+
+    def store_configmap_keys(
+        self,
+        name: str,
+        data: dict[str, str],
+        labels: dict[str, str] | None = None,
+        namespace: str = "",
+    ):
+        """
+        Add the keys to the ConfigMap, creating it when missing. A single attempt: a concurrent write fails
+        with a conflict, which the caller is expected to retry.
+        """
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None:
+            self.create_configmap(
+                namespace=namespace,
+                body=client.V1ConfigMap(
+                    metadata=client.V1ObjectMeta(name=name, labels=labels),
+                    data=data,
+                ),
+            )
+            return
+
+        # Replacing the object that was read keeps its resourceVersion, so a concurrent write fails with a conflict.
+        configmap.data = {**(configmap.data or {}), **data}
+        self.replace_configmap(name, configmap, namespace)
+
+    def delete_configmap_keys(
+        self,
+        name: str,
+        keys: list[str],
+        delete_if_empty: bool = False,
+        namespace: str = "",
+    ):
+        """
+        Remove the keys from the ConfigMap, deleting the ConfigMap itself when no keys are left and
+        delete_if_empty is set. A single attempt: a concurrent write fails with a conflict, which the caller
+        is expected to retry.
+        """
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None or not set(keys) & set(configmap.data or {}):
+            return
+
+        remaining_data = {
+            key: value for key, value in configmap.data.items() if key not in keys
+        }
+        try:
+            if remaining_data or not delete_if_empty:
+                configmap.data = remaining_data
+                self.replace_configmap(name, configmap, namespace)
+                return
+
+            # The preconditions make a concurrent addition fail with a conflict instead of being deleted.
+            self.delete_configmap(
+                name,
+                namespace=namespace,
+                body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(
+                        resource_version=configmap.metadata.resource_version,
+                        uid=configmap.metadata.uid,
+                    )
+                ),
+            )
+        except mlrun.errors.MLRunNotFoundError:
+            # The ConfigMap was deleted concurrently, which is the outcome that was asked for.
+            return
 
     @staticmethod
     def _hash_label(value: str) -> str:

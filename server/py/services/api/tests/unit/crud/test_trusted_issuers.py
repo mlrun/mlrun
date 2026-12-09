@@ -321,6 +321,26 @@ def test_delete_trusted_issuer_retries_on_conflict(k8s_helper):
     assert k8s_helper.replace_configmap.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "configmap_data, failing_call",
+    [
+        ({"a": "{}"}, "delete_configmap"),
+        ({"a": "{}", "b": "{}"}, "replace_configmap"),
+    ],
+)
+def test_delete_trusted_issuer_of_a_configmap_deleted_concurrently_is_a_noop(
+    k8s_helper, configmap_data, failing_call
+):
+    k8s_helper.read_configmap.return_value = _configmap(configmap_data)
+    getattr(k8s_helper, failing_call).side_effect = mlrun.errors.MLRunNotFoundError(
+        "not found"
+    )
+
+    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a")
+
+    getattr(k8s_helper, failing_call).assert_called_once()
+
+
 @pytest.mark.parametrize("configmap_data", [None, {"b": "{}"}])
 def test_delete_missing_trusted_issuer_is_a_noop(k8s_helper, configmap_data):
     k8s_helper.read_configmap.return_value = (

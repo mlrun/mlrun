@@ -117,22 +117,26 @@ class TrustedIssuers(
             for issuer_name, issuer in configmap.data.items()
             if issuer_name != name
         }
-        if remaining_issuers:
-            configmap.data = remaining_issuers
-            k8s_helper.replace_configmap(configmap_name, configmap)
-            return
+        try:
+            if remaining_issuers:
+                configmap.data = remaining_issuers
+                k8s_helper.replace_configmap(configmap_name, configmap)
+                return
 
-        # No issuers left, so delete the empty ConfigMap. The preconditions make a concurrent addition
-        # fail with a conflict instead of being deleted.
-        k8s_helper.delete_configmap(
-            configmap_name,
-            body=kubernetes.client.V1DeleteOptions(
-                preconditions=kubernetes.client.V1Preconditions(
-                    resource_version=configmap.metadata.resource_version,
-                    uid=configmap.metadata.uid,
-                )
-            ),
-        )
+            # No issuers left, so delete the empty ConfigMap. The preconditions make a concurrent addition
+            # fail with a conflict instead of being deleted.
+            k8s_helper.delete_configmap(
+                configmap_name,
+                body=kubernetes.client.V1DeleteOptions(
+                    preconditions=kubernetes.client.V1Preconditions(
+                        resource_version=configmap.metadata.resource_version,
+                        uid=configmap.metadata.uid,
+                    )
+                ),
+            )
+        except mlrun.errors.MLRunNotFoundError:
+            # The ConfigMap was deleted concurrently, which is the outcome that was asked for.
+            return
 
     def _read_stored_issuers(self, project: str) -> dict[str, str]:
         configmap = framework.utils.singletons.k8s.get_k8s_helper().read_configmap(

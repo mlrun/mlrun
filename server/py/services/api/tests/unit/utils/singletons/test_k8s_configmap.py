@@ -82,3 +82,14 @@ def test_delete_configmap_passes_the_delete_options(k8s_helper):
     delete_call = k8s_helper.v1api.delete_namespaced_config_map
     assert delete_call.call_args.kwargs["name"] == CONFIGMAP_NAME
     assert delete_call.call_args.kwargs["body"] is delete_options
+
+
+def test_delete_configmap_precondition_failure_is_a_conflict_error(k8s_helper):
+    k8s_helper.v1api.delete_namespaced_config_map.side_effect = (
+        k8s_client_rest.ApiException(status=http.HTTPStatus.CONFLICT.value)
+    )
+
+    with pytest.raises(mlrun.errors.MLRunConflictError):
+        k8s_helper.delete_configmap(
+            CONFIGMAP_NAME, body=kubernetes.client.V1DeleteOptions()
+        )

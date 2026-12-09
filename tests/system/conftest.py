@@ -105,6 +105,9 @@ def pytest_runtest_makereport(item: Function, call: CallInfo) -> TestReport:
     #     print(f"Failed to post test report to slack: {exc}")
 
 
+_MAX_REPORTED_NOT_PASSED_TESTS = 10
+
+
 @dataclasses.dataclass
 class SessionSummary:
     title: str
@@ -114,8 +117,9 @@ class SessionSummary:
     succeeded: bool
     total_executed_tests: int
     total_failed_tests: int
-    # node id and whether the test failed, for up to 10 tests that did not pass
-    not_passed_tests: list[tuple[str, bool]]
+    # node id and pytest outcome ("failed", "skipped", ...) for up to 10 tests that did not pass
+    not_passed_tests: list[tuple[str, str]]
+    total_not_passed_tests: int = 0
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
@@ -128,7 +132,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
 
     # write the report first, so a slack failure doesn't prevent it
     if report_path:
-        write_session_report(summary=summary, report_path=report_path)
+        try:
+            write_session_report(summary=summary, report_path=report_path)
+        except OSError as exc:
+            print(f"Failed to write system tests report to {report_path}: {exc}")
 
     if slack_url:
         post_report_session_finish_to_slack(
@@ -142,7 +149,8 @@ def post_report_session_finish_to_slack(
 ):
     text = f"*{summary.title}*\n{summary.session_info}"
     data = {"text": text, "attachments": []}
-    for node_id, test_failed in summary.not_passed_tests:
+    for node_id, outcome in summary.not_passed_tests:
+        test_failed = outcome == "failed"
         data["attachments"].append(
             {
                 "color": "danger" if test_failed else "good",
@@ -176,8 +184,11 @@ def write_session_report(summary: SessionSummary, report_path: str):
     message = f"{summary.title}\n{summary.session_info}"
     if summary.not_passed_tests:
         message += "\n\nTests that did not pass:"
-    for node_id, test_failed in summary.not_passed_tests:
-        message += f"\n{node_id} - {'Failed' if test_failed else 'Passed'}"
+        for node_id, outcome in summary.not_passed_tests:
+            message += f"\n{node_id} - {outcome.capitalize()}"
+        remaining = summary.total_not_passed_tests - len(summary.not_passed_tests)
+        if remaining > 0:
+            message += f"\n... and {remaining} more"
 
     # RFC 5322 headers + body fragment; From/To/Date are prepended when sending
     body = message.replace("\r\n", "\n").replace("\n", "\r\n")
@@ -271,7 +282,7 @@ def _build_session_summary(
 
     # skip passed tests, listing them spams the channel and can exceed the message size limit
     not_passed_tests = [
-        (item.nodeid, test_report.failed)
+        (item.nodeid, test_report.outcome)
         for item, test_report in session.results.items()
         if not test_report.passed
     ]
@@ -284,5 +295,6 @@ def _build_session_summary(
         succeeded=exitstatus == ExitCode.OK,
         total_executed_tests=total_executed_tests,
         total_failed_tests=total_failed_tests,
-        not_passed_tests=not_passed_tests[:10],
+        not_passed_tests=not_passed_tests[:_MAX_REPORTED_NOT_PASSED_TESTS],
+        total_not_passed_tests=len(not_passed_tests),
     )

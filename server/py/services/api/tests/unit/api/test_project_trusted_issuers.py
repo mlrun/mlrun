@@ -84,7 +84,7 @@ def test_store_trusted_issuer(
     assert query_resource_permissions_mock.await_args.args[:4] == (
         mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
         PROJECT,
-        "okta",
+        "",
         mlrun.common.schemas.AuthorizationAction.store,
     )
     store_call.assert_called_once()
@@ -110,7 +110,7 @@ def test_get_trusted_issuer_full_access_by_permission(
     assert response.json()["name"] == "okta"
     get_call.assert_called_once_with(PROJECT, "okta", full_access=has_full_access)
     query_project_permissions_mock.assert_awaited_once()
-    assert query_resource_permissions_mock.await_args.args[2] == "okta"
+    assert query_resource_permissions_mock.await_args.args[2] == ""
     assert query_resource_permissions_mock.await_args.kwargs == {
         "raise_on_forbidden": False
     }

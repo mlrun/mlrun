@@ -43,7 +43,6 @@ async def store_trusted_issuer(
     await _ensure_project_and_permissions(
         db_session,
         project,
-        issuer.name,
         mlrun.common.schemas.AuthorizationAction.store,
         auth_info,
     )
@@ -67,7 +66,6 @@ async def list_trusted_issuers(
     has_full_access = await _ensure_project_and_permissions(
         db_session,
         project,
-        "",
         mlrun.common.schemas.AuthorizationAction.read,
         auth_info,
         raise_on_forbidden=False,
@@ -94,7 +92,6 @@ async def get_trusted_issuer(
     has_full_access = await _ensure_project_and_permissions(
         db_session,
         project,
-        name,
         mlrun.common.schemas.AuthorizationAction.read,
         auth_info,
         raise_on_forbidden=False,
@@ -122,7 +119,6 @@ async def delete_trusted_issuer(
     await _ensure_project_and_permissions(
         db_session,
         project,
-        name,
         mlrun.common.schemas.AuthorizationAction.delete,
         auth_info,
     )
@@ -135,7 +131,6 @@ async def delete_trusted_issuer(
 async def _ensure_project_and_permissions(
     db_session: Session,
     project: str,
-    issuer_name: str,
     action: mlrun.common.schemas.AuthorizationAction,
     auth_info: mlrun.common.schemas.AuthInfo,
     raise_on_forbidden: bool = True,
@@ -160,7 +155,7 @@ async def _ensure_project_and_permissions(
     return await verifier.query_project_resource_permissions(
         mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
         project,
-        issuer_name,
+        "",
         action,
         auth_info,
         raise_on_forbidden=raise_on_forbidden,

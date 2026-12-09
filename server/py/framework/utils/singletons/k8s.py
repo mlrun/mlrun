@@ -1349,7 +1349,7 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
             raise mlrun.errors.MLRunInvalidArgumentError(
                 "Project name is required to resolve the trusted issuers ConfigMap name"
             )
-        return f"{mlrun.mlconf.trusted_issuers.configmap_prefix}{project_name}"
+        return f"{mlrun.mlconf.trusted_issuers.configmap_prefix}-{project_name}"
 
     @raise_for_status_code
     def _store_project_trusted_issuer(

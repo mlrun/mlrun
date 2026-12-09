@@ -33,9 +33,10 @@ def k8s_helper() -> framework.utils.singletons.k8s.K8sHelper:
 
 
 def test_configmap_name_is_prefix_plus_project(k8s_helper):
+    mlrun.mlconf.trusted_issuers.configmap_prefix = "custom-issuers"
     assert (
         k8s_helper.get_project_trusted_issuers_configmap_name("my-project")
-        == f"{mlrun.mlconf.trusted_issuers.configmap_prefix}my-project"
+        == "custom-issuers-my-project"
     )
 
 

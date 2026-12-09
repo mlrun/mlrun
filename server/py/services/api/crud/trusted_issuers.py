@@ -86,7 +86,7 @@ class TrustedIssuers(
         if not full_access:
             return mlrun.common.schemas.TrustedIssuerOut(name=name)
         issuer = json.loads(stored_issuer)
-        issuer["name"] = issuer.pop("issuer_name")
+        issuer["name"] = issuer.pop("issuer_name", name)
         return mlrun.common.schemas.TrustedIssuerOut.model_validate(issuer)
 
     @staticmethod
@@ -99,21 +99,19 @@ class TrustedIssuers(
         issuer_data["issuer_name"] = issuer_data.pop("name")
         return json.dumps(issuer_data)
 
-    @staticmethod
-    def _validate_issuer(issuer: mlrun.common.schemas.TrustedIssuer):
+    def _validate_issuer(self, issuer: mlrun.common.schemas.TrustedIssuer):
         # The name becomes a ConfigMap key, so it must be a valid k8s name (DNS subdomain).
         mlrun.utils.helpers.verify_field_regex(
             "trusted_issuer.name",
             issuer.name,
             mlrun.utils.regex.dns_1123_subdomain,
         )
-        TrustedIssuers._validate_https_url("issuer_url", issuer.issuer_url)
+        self._validate_https_url("issuer_url", issuer.issuer_url)
         # jwks_url, audiences and identity_claim are optional: unset (None or empty) is valid.
         if issuer.jwks_url:
-            TrustedIssuers._validate_https_url("jwks_url", issuer.jwks_url)
+            self._validate_https_url("jwks_url", issuer.jwks_url)
 
-    @staticmethod
-    def _validate_https_url(field: str, url: str):
+    def _validate_https_url(self, field: str, url: str):
         try:
             parsed_url = urllib.parse.urlparse(url)
             valid = parsed_url.scheme == "https" and bool(parsed_url.hostname)

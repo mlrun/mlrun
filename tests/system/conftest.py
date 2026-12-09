@@ -13,7 +13,12 @@
 # limitations under the License.
 
 import collections
+import dataclasses
+import email.message
+import email.utils
 import os
+import smtplib
+import ssl
 import time
 
 import humanfriendly
@@ -104,19 +109,193 @@ def pytest_runtest_makereport(item: Function, call: CallInfo) -> TestReport:
     #     print(f"Failed to post test report to slack: {exc}")
 
 
+_MAX_REPORTED_NOT_PASSED_TESTS = 10
+_SMTP_TIMEOUT_SECONDS = 30
+
+
+@dataclasses.dataclass
+class SmtpConfig:
+    host: str
+    port: int
+    username: str
+    password: str
+    sender: str
+    recipient: str
+
+
+@dataclasses.dataclass
+class SessionSummary:
+    title: str
+    session_info: str
+    component: str
+    branch: str
+    succeeded: bool
+    total_executed_tests: int
+    total_failed_tests: int
+    # node id and pytest outcome ("failed", "skipped", ...) for up to 10 tests that did not pass
+    not_passed_tests: list[tuple[str, str]]
+    total_not_passed_tests: int = 0
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: ExitCode):
     slack_url = os.getenv("MLRUN_SYSTEM_TESTS_SLACK_WEBHOOK_URL")
+    smtp_config = _load_smtp_config()
+    if not slack_url and not smtp_config:
+        return
+
+    summary = _build_session_summary(session=session, exitstatus=exitstatus)
+
+    # send the email first, so a slack failure doesn't prevent it
+    if smtp_config:
+        try:
+            send_report_session_finish_email(summary=summary, smtp_config=smtp_config)
+        except (OSError, smtplib.SMTPException) as exc:
+            print(f"Failed to send system tests email report: {exc}")
+
     if slack_url:
         post_report_session_finish_to_slack(
-            session,
-            exitstatus,
-            slack_url,
+            summary=summary,
+            slack_webhook_url=slack_url,
         )
 
 
 def post_report_session_finish_to_slack(
-    session: pytest.Session, exitstatus: ExitCode, slack_webhook_url
+    summary: SessionSummary, slack_webhook_url: str
 ):
+    text = f"*{summary.title}*\n{summary.session_info}"
+    data = {"text": text, "attachments": []}
+    for node_id, outcome in summary.not_passed_tests:
+        test_failed = outcome == "failed"
+        data["attachments"].append(
+            {
+                "color": "danger" if test_failed else "good",
+                "fields": [
+                    {
+                        "value": f"{node_id} - {'Failed' if test_failed else 'Passed'}",
+                        "short": False,
+                    }
+                ],
+            }
+        )
+
+    res = requests.post(slack_webhook_url, json=data)
+    res.raise_for_status()
+
+
+def send_report_session_finish_email(summary: SessionSummary, smtp_config: SmtpConfig):
+    if summary.succeeded:
+        result = f"passed ({summary.total_executed_tests} tests)"
+    else:
+        result = (
+            f"failed ({summary.total_failed_tests} of {summary.total_executed_tests})"
+        )
+
+    subject = f"System tests {summary.component}"
+    if summary.branch:
+        subject += f" [{summary.branch}]"
+    subject += f": {result}"
+    subject = subject.replace("\r", " ").replace("\n", " ")
+
+    body = f"{summary.title}\n{summary.session_info}"
+    if summary.not_passed_tests:
+        body += "\n\nTests that did not pass:"
+        for node_id, outcome in summary.not_passed_tests:
+            body += f"\n{node_id} - {outcome.capitalize()}"
+        remaining = summary.total_not_passed_tests - len(summary.not_passed_tests)
+        if remaining > 0:
+            body += f"\n... and {remaining} more"
+
+    message = email.message.EmailMessage()
+    message["From"] = smtp_config.sender
+    message["To"] = smtp_config.recipient
+    message["Date"] = email.utils.formatdate(usegmt=True)
+    message["Subject"] = subject
+    message.set_content(body, charset="utf-8")
+
+    ssl_context = ssl.create_default_context()
+    if smtp_config.port == 465:
+        with smtplib.SMTP_SSL(
+            host=smtp_config.host,
+            port=smtp_config.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
+            context=ssl_context,
+        ) as server:
+            server.login(user=smtp_config.username, password=smtp_config.password)
+            server.send_message(msg=message)
+    else:
+        with smtplib.SMTP(
+            host=smtp_config.host,
+            port=smtp_config.port,
+            timeout=_SMTP_TIMEOUT_SECONDS,
+        ) as server:
+            server.ehlo()
+            server.starttls(context=ssl_context)
+            server.ehlo()
+            server.login(user=smtp_config.username, password=smtp_config.password)
+            server.send_message(msg=message)
+
+
+def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
+    if not report.failed:
+        return
+
+    if not slack_webhook_url:
+        return
+
+    data = {
+        "text": f"Test `{report.head_line}` has failed.",
+        "attachments": [
+            {
+                "color": "danger",
+                "fields": [
+                    {
+                        "value": f"```{report.longreprtext[-1000:]}```",
+                        "short": False,
+                    },
+                ],
+            },
+        ],
+    }
+    res = requests.post(slack_webhook_url, json=data)
+    res.raise_for_status()
+
+
+def _load_smtp_config() -> SmtpConfig | None:
+    required_vars = {
+        "host": "MLRUN_SYSTEM_TESTS_SMTP_HOST",
+        "username": "MLRUN_SYSTEM_TESTS_SMTP_USERNAME",
+        "password": "MLRUN_SYSTEM_TESTS_SMTP_PASSWORD",
+        "sender": "MLRUN_SYSTEM_TESTS_SMTP_FROM",
+        "recipient": "MLRUN_SYSTEM_TESTS_SMTP_TO",
+    }
+    values = {field: os.getenv(env_var, "") for field, env_var in required_vars.items()}
+    if not any(values.values()):
+        return None
+
+    missing = [env_var for field, env_var in required_vars.items() if not values[field]]
+    if missing:
+        print(
+            "Skipping system tests email report; missing SMTP environment variables: "
+            f"{', '.join(missing)}"
+        )
+        return None
+
+    raw_port = os.getenv("MLRUN_SYSTEM_TESTS_SMTP_PORT") or "587"
+    try:
+        port = int(raw_port)
+    except ValueError:
+        print(
+            "Skipping system tests email report; invalid MLRUN_SYSTEM_TESTS_SMTP_PORT: "
+            f"{raw_port!r}"
+        )
+        return None
+
+    return SmtpConfig(port=port, **values)
+
+
+def _build_session_summary(
+    session: pytest.Session, exitstatus: ExitCode
+) -> SessionSummary:
     reporter: TerminalReporter = session.config.pluginmanager.get_plugin(
         "terminalreporter"
     )
@@ -166,56 +345,22 @@ def post_report_session_finish_to_slack(
     test_session_info += f"\nDuration: {humanfriendly.format_timespan(test_duration)}"
     test_session_info += f"\nRun URL: {run_url}"
     test_session_info += f"\nPath: {','.join(session.config.option.file_or_dir)}"
-    text = f"*{text}*\n{test_session_info}"
 
-    data = {"text": text, "attachments": []}
-    for item, test_report in session.results.items():
-        # currently do not send information about passed tests
-        # it spams the slack channel and makes message big enough for API to allow it
-        if test_report.passed:
-            continue
+    # skip passed tests, listing them spams the channel and can exceed the message size limit
+    not_passed_tests = [
+        (item.nodeid, test_report.outcome)
+        for item, test_report in session.results.items()
+        if not test_report.passed
+    ]
 
-        item: Function = item
-        test_report: TestReport = test_report
-        test_failed = test_report.failed
-        data["attachments"].append(
-            {
-                "color": "danger" if test_failed else "good",
-                "fields": [
-                    {
-                        "value": f"{item.nodeid} - {'Failed' if test_failed else 'Passed'}",
-                        "short": False,
-                    }
-                ],
-            }
-        )
-
-    # attach up to 10 items
-    data["attachments"] = data["attachments"][:10]
-    res = requests.post(slack_webhook_url, json=data)
-    res.raise_for_status()
-
-
-def post_report_failed_to_slack(report: TestReport, slack_webhook_url: str):
-    if not report.failed:
-        return
-
-    if not slack_webhook_url:
-        return
-
-    data = {
-        "text": f"Test `{report.head_line}` has failed.",
-        "attachments": [
-            {
-                "color": "danger",
-                "fields": [
-                    {
-                        "value": f"```{report.longreprtext[-1000:]}```",
-                        "short": False,
-                    },
-                ],
-            },
-        ],
-    }
-    res = requests.post(slack_webhook_url, json=data)
-    res.raise_for_status()
+    return SessionSummary(
+        title=text,
+        session_info=test_session_info,
+        component=mlrun_system_tests_component or "mlrun",
+        branch=mlrun_current_branch,
+        succeeded=exitstatus == ExitCode.OK,
+        total_executed_tests=total_executed_tests,
+        total_failed_tests=total_failed_tests,
+        not_passed_tests=not_passed_tests[:_MAX_REPORTED_NOT_PASSED_TESTS],
+        total_not_passed_tests=len(not_passed_tests),
+    )

@@ -2535,6 +2535,38 @@ def test_set_secrets_file_not_found():
     assert f"{file_name} does not exist" in str(excinfo.value)
 
 
+@pytest.mark.parametrize("method_name", ["add_trusted_issuer", "update_trusted_issuer"])
+def test_project_store_issuer(method_name):
+    project = mlrun.new_project("project-name", save=False)
+    db = unittest.mock.Mock()
+    with unittest.mock.patch("mlrun.db.get_run_db", return_value=db):
+        getattr(project, method_name)(
+            name="okta",
+            issuer_url="https://okta.example.com",
+            audiences=["aud"],
+        )
+
+    db.store_trusted_issuer.assert_called_once_with(
+        "project-name",
+        mlrun.common.schemas.TrustedIssuer(
+            name="okta", issuer_url="https://okta.example.com", audiences=["aud"]
+        ),
+    )
+
+
+def test_project_issuer_read_and_remove():
+    project = mlrun.new_project("project-name", save=False)
+    db = unittest.mock.Mock()
+    with unittest.mock.patch("mlrun.db.get_run_db", return_value=db):
+        assert project.get_trusted_issuer("okta") == db.get_trusted_issuer.return_value
+        assert project.list_trusted_issuers() == db.list_trusted_issuers.return_value
+        project.remove_trusted_issuer("okta")
+
+    db.get_trusted_issuer.assert_called_once_with("project-name", "okta")
+    db.list_trusted_issuers.assert_called_once_with("project-name")
+    db.delete_trusted_issuer.assert_called_once_with("project-name", "okta")
+
+
 def test_authenticated_git_action_with_remote_cleanup(mock_git_repo):
     project_name = "project-name"
     project = mlrun.new_project(project_name, save=False)

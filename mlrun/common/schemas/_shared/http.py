@@ -33,6 +33,7 @@ class HTTPTriggerAuthenticationMode(mlrun.common.types.StrEnum):
     api = "api"
     browser = "browser"
     basic = "basicAuth"
+    external = "external"
 
     @classmethod
     def values(cls) -> set[str]:

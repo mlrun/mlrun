@@ -2535,7 +2535,7 @@ def test_set_secrets_file_not_found():
     assert f"{file_name} does not exist" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("method_name", ["add_issuer", "update_issuer"])
+@pytest.mark.parametrize("method_name", ["add_trusted_issuer", "update_trusted_issuer"])
 def test_project_store_issuer(method_name):
     project = mlrun.new_project("project-name", save=False)
     db = unittest.mock.Mock()
@@ -2558,9 +2558,9 @@ def test_project_issuer_read_and_remove():
     project = mlrun.new_project("project-name", save=False)
     db = unittest.mock.Mock()
     with unittest.mock.patch("mlrun.db.get_run_db", return_value=db):
-        assert project.get_issuer("okta") == db.get_trusted_issuer.return_value
-        assert project.get_issuers() == db.list_trusted_issuers.return_value
-        project.remove_issuer("okta")
+        assert project.get_trusted_issuer("okta") == db.get_trusted_issuer.return_value
+        assert project.list_trusted_issuers() == db.list_trusted_issuers.return_value
+        project.remove_trusted_issuer("okta")
 
     db.get_trusted_issuer.assert_called_once_with("project-name", "okta")
     db.list_trusted_issuers.assert_called_once_with("project-name")

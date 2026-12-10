@@ -3940,7 +3940,7 @@ class MlrunProject(ModelObj):
             self.metadata.name, provider=provider, secrets=env_vars
         )
 
-    def add_issuer(
+    def add_trusted_issuer(
         self,
         name: str,
         issuer_url: str,
@@ -3955,7 +3955,7 @@ class MlrunProject(ModelObj):
 
         Example::
 
-            project.add_issuer(
+            project.add_trusted_issuer(
                 name="okta",
                 issuer_url="https://example.okta.com",
                 audiences=["my-audience"],
@@ -3978,7 +3978,7 @@ class MlrunProject(ModelObj):
             ),
         )
 
-    def update_issuer(
+    def update_trusted_issuer(
         self,
         name: str,
         issuer_url: str,
@@ -3995,7 +3995,7 @@ class MlrunProject(ModelObj):
         :param audiences: Accepted token audiences.
         :param identity_claim: The token claim that identifies the caller.
         """
-        self.add_issuer(
+        self.add_trusted_issuer(
             name=name,
             issuer_url=issuer_url,
             jwks_url=jwks_url,
@@ -4003,7 +4003,7 @@ class MlrunProject(ModelObj):
             identity_claim=identity_claim,
         )
 
-    def remove_issuer(self, name: str):
+    def remove_trusted_issuer(self, name: str):
         """Remove a trusted issuer from the project, applied immediately. Removing an issuer that
         doesn't exist is not an error. An issuer still used by functions can't be removed.
 
@@ -4011,7 +4011,7 @@ class MlrunProject(ModelObj):
         """
         mlrun.db.get_run_db().delete_trusted_issuer(self.metadata.name, name)
 
-    def get_issuer(self, name: str) -> mlrun.common.schemas.TrustedIssuer:
+    def get_trusted_issuer(self, name: str) -> mlrun.common.schemas.TrustedIssuer:
         """Get a project trusted issuer. Without full access to the project's trusted issuers,
         only the issuer name is returned.
 
@@ -4020,7 +4020,7 @@ class MlrunProject(ModelObj):
         """
         return mlrun.db.get_run_db().get_trusted_issuer(self.metadata.name, name)
 
-    def get_issuers(self) -> list[mlrun.common.schemas.TrustedIssuer]:
+    def list_trusted_issuers(self) -> list[mlrun.common.schemas.TrustedIssuer]:
         """List the project's trusted issuers. Without full access to the project's trusted issuers,
         only the issuer names are returned.
 

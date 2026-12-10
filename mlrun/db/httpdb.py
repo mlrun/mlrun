@@ -3849,8 +3849,7 @@ class HTTPRunDB(RunDBInterface):
         error_message = f"Failed listing trusted issuers of project {project}"
         response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
         return [
-            mlrun.common.schemas.TrustedIssuer(**issuer)
-            for issuer in response.json()
+            mlrun.common.schemas.TrustedIssuer(**issuer) for issuer in response.json()
         ]
 
     def get_trusted_issuer(

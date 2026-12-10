@@ -783,7 +783,7 @@ class RemoteRuntime(KubeResource):
         :param authentication_creds: ``(username, password)`` tuple — required when
             ``authentication_mode`` is ``basicAuth``, must be omitted for all other modes.
         :param authentication_issuer: Name of one of the project's trusted issuers (see
-            :py:meth:`~mlrun.projects.MlrunProject.add_issuer`) — required when ``authentication_mode``
+            :py:meth:`~mlrun.projects.MlrunProject.add_trusted_issuer`) — required when ``authentication_mode``
             is ``external``, must be omitted for all other modes.
 
         :return: function object (self)

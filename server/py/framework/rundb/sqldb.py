@@ -1023,12 +1023,12 @@ class SQLRunDB(RunDBInterface):
 
     def list_trusted_issuers(
         self, project: str
-    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
         raise NotImplementedError()
 
     def get_trusted_issuer(
         self, project: str, name: str
-    ) -> mlrun.common.schemas.TrustedIssuerOut:
+    ) -> mlrun.common.schemas.TrustedIssuer:
         raise NotImplementedError()
 
     def delete_trusted_issuer(self, project: str, name: str):

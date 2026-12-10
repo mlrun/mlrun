@@ -3838,7 +3838,7 @@ class HTTPRunDB(RunDBInterface):
 
     def list_trusted_issuers(
         self, project: str
-    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
         """List the project's trusted issuers. Callers without full access to the project's trusted issuers
         get the issuer names only.
 
@@ -3849,13 +3849,13 @@ class HTTPRunDB(RunDBInterface):
         error_message = f"Failed listing trusted issuers of project {project}"
         response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
         return [
-            mlrun.common.schemas.TrustedIssuerOut(**issuer)
+            mlrun.common.schemas.TrustedIssuer(**issuer)
             for issuer in response.json()
         ]
 
     def get_trusted_issuer(
         self, project: str, name: str
-    ) -> mlrun.common.schemas.TrustedIssuerOut:
+    ) -> mlrun.common.schemas.TrustedIssuer:
         """Get a project trusted issuer. Callers without full access to the project's trusted issuers
         get the issuer name only.
 
@@ -3866,7 +3866,7 @@ class HTTPRunDB(RunDBInterface):
         path = f"projects/{project}/trusted-issuers/{name}"
         error_message = f"Failed getting trusted issuer {project}/{name}"
         response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
-        return mlrun.common.schemas.TrustedIssuerOut(**response.json())
+        return mlrun.common.schemas.TrustedIssuer(**response.json())
 
     def delete_trusted_issuer(self, project: str, name: str):
         """Delete a project trusted issuer. Deleting an issuer that doesn't exist is not an error.

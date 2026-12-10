@@ -685,8 +685,8 @@ def test_list_trusted_issuers(api_call_db):
         "projects/proj/trusted-issuers",
     )
     assert issuers == [
-        mlrun.common.schemas.TrustedIssuerOut(name="a"),
-        mlrun.common.schemas.TrustedIssuerOut(name="b"),
+        mlrun.common.schemas.TrustedIssuer(name="a"),
+        mlrun.common.schemas.TrustedIssuer(name="b"),
     ]
 
 
@@ -695,12 +695,12 @@ def test_list_trusted_issuers(api_call_db):
     [
         (
             {"name": "okta", "issuer_url": "https://okta.example.com"},
-            mlrun.common.schemas.TrustedIssuerOut(
+            mlrun.common.schemas.TrustedIssuer(
                 name="okta", issuer_url="https://okta.example.com"
             ),
         ),
         # A caller without full access gets the name only.
-        ({"name": "okta"}, mlrun.common.schemas.TrustedIssuerOut(name="okta")),
+        ({"name": "okta"}, mlrun.common.schemas.TrustedIssuer(name="okta")),
     ],
 )
 def test_get_trusted_issuer(api_call_db, response, expected):

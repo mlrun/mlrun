@@ -683,13 +683,13 @@ class RunDBInterface(ABC):
     @abstractmethod
     def list_trusted_issuers(
         self, project: str
-    ) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
         pass
 
     @abstractmethod
     def get_trusted_issuer(
         self, project: str, name: str
-    ) -> mlrun.common.schemas.TrustedIssuerOut:
+    ) -> mlrun.common.schemas.TrustedIssuer:
         pass
 
     @abstractmethod

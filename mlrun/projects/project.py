@@ -4011,7 +4011,7 @@ class MlrunProject(ModelObj):
         """
         mlrun.db.get_run_db().delete_trusted_issuer(self.metadata.name, name)
 
-    def get_issuer(self, name: str) -> mlrun.common.schemas.TrustedIssuerOut:
+    def get_issuer(self, name: str) -> mlrun.common.schemas.TrustedIssuer:
         """Get a project trusted issuer. Without full access to the project's trusted issuers,
         only the issuer name is returned.
 
@@ -4020,7 +4020,7 @@ class MlrunProject(ModelObj):
         """
         return mlrun.db.get_run_db().get_trusted_issuer(self.metadata.name, name)
 
-    def get_issuers(self) -> list[mlrun.common.schemas.TrustedIssuerOut]:
+    def get_issuers(self) -> list[mlrun.common.schemas.TrustedIssuer]:
         """List the project's trusted issuers. Without full access to the project's trusted issuers,
         only the issuer names are returned.
 

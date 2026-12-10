@@ -67,15 +67,7 @@ class ProjectMonitoringSpec(pydantic.v1.BaseModel):
 
 
 class TrustedIssuer(pydantic.v1.BaseModel):
-    name: str
-    issuer_url: str
-    jwks_url: str | None = None
-    audiences: list[str] | None = None
-    identity_claim: str | None = None
-
-
-class TrustedIssuerOut(pydantic.v1.BaseModel):
-    """List item: only ``name`` is set for a caller without trusted-issuers permission."""
+    """Only ``name`` is set in a response to a caller without trusted-issuers permission."""
 
     name: str
     issuer_url: str | None = None

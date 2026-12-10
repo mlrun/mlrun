@@ -1192,6 +1192,7 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
         namespace: str = "",
         raise_on_error=True,
         grace_period_seconds: int | None = None,
+        body: client.V1DeleteOptions | None = None,
     ):
         namespace = self.resolve_namespace(namespace)
 
@@ -1200,6 +1201,7 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
                 name=name,
                 namespace=namespace,
                 grace_period_seconds=grace_period_seconds,
+                body=body,
                 _request_timeout=self._resolve_k8s_timeout(),
             )
         except k8s_client_rest.ApiException as exc:
@@ -1235,38 +1237,16 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
             _request_timeout=self._resolve_k8s_timeout(K8S_TIMEOUT_LIST),
         )
 
-    def store_project_trusted_issuer(
-        self,
-        project_name: str,
-        issuer_name: str,
-        issuer_data: str,
-        namespace: str = "",
-        retry_on_conflict_count: int = 5,
-    ) -> str:
-        """Add or replace one issuer key in the project's trusted issuers ConfigMap, retrying upon a conflict."""
-        configmap_name = self.get_project_trusted_issuers_configmap_name(project_name)
-        run_with_retry(
-            retry_count=retry_on_conflict_count,
-            func=self._store_project_trusted_issuer,
-            retry_on_exceptions=mlrun.errors.MLRunConflictError,
-            configmap_name=configmap_name,
-            project_name=project_name,
-            issuer_name=issuer_name,
-            issuer_data=issuer_data,
-            namespace=namespace,
-        )
-        return configmap_name
-
     @raise_for_status_code
-    def get_project_trusted_issuers(
+    def read_configmap(
         self,
-        project_name: str,
+        name: str,
         namespace: str = "",
-    ) -> dict[str, str] | None:
-        """Return the project's trusted issuers ConfigMap data, or None when the ConfigMap does not exist."""
+    ) -> client.V1ConfigMap | None:
+        """Return the ConfigMap, or None when it does not exist."""
         try:
-            configmap = self.v1api.read_namespaced_config_map(
-                self.get_project_trusted_issuers_configmap_name(project_name),
+            return self.v1api.read_namespaced_config_map(
+                name,
                 self.resolve_namespace(namespace),
                 _request_timeout=self._resolve_k8s_timeout(),
             )
@@ -1274,130 +1254,96 @@ class K8sHelper(mlsecrets.SecretProviderInterface):
             if exc.status == http.HTTPStatus.NOT_FOUND.value:
                 return None
             raise
-        return configmap.data or {}
 
     @raise_for_status_code
-    def delete_project_trusted_issuer(
+    def replace_configmap(
         self,
-        project_name: str,
-        issuer_name: str,
+        name: str,
+        body: client.V1ConfigMap,
         namespace: str = "",
-    ) -> str:
-        """Delete one issuer key from the project's trusted issuers ConfigMap, and the ConfigMap when it is empty."""
-        configmap_name = self.get_project_trusted_issuers_configmap_name(project_name)
-        namespace = self.resolve_namespace(namespace)
-        try:
-            configmap = self.v1api.read_namespaced_config_map(
-                configmap_name,
-                namespace,
-                _request_timeout=self._resolve_k8s_timeout(),
-            )
-        except k8s_client_rest.ApiException as exc:
-            if exc.status == http.HTTPStatus.NOT_FOUND.value:
-                logger.info(
-                    "Trusted issuers ConfigMap does not exist, nothing to delete",
-                    configmap_name=configmap_name,
-                )
-                return configmap_name
-            logger.error(
-                "Failed to retrieve trusted issuers ConfigMap",
-                configmap_name=configmap_name,
-                exc=mlrun.errors.err_to_str(exc),
-            )
-            raise
+    ):
+        """Replace the ConfigMap, failing with a conflict when its resourceVersion is stale."""
+        return self.v1api.replace_namespaced_config_map(
+            name,
+            namespace=self.resolve_namespace(namespace),
+            body=body,
+            _request_timeout=self._resolve_k8s_timeout(),
+        )
 
-        if issuer_name not in (configmap.data or {}):
-            logger.info(
-                "Trusted issuer name does not exist, nothing to delete",
-                configmap_name=configmap_name,
-                issuer_name=issuer_name,
-            )
-            return configmap_name
+    def read_configmap_data(
+        self, name: str, namespace: str = ""
+    ) -> dict[str, str] | None:
+        """Return the ConfigMap's data, or None when it does not exist."""
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None:
+            return None
+        return configmap.data or {}
 
-        issuers = {
-            name: issuer
-            for name, issuer in configmap.data.items()
-            if name != issuer_name
-        }
-        if issuers:
-            configmap.data = issuers
-            self.v1api.replace_namespaced_config_map(
-                configmap_name,
+    def store_configmap_keys(
+        self,
+        name: str,
+        data: dict[str, str],
+        labels: dict[str, str] | None = None,
+        namespace: str = "",
+    ):
+        """
+        Add the keys to the ConfigMap, creating it when missing. A single attempt: a concurrent write fails
+        with a conflict, which the caller is expected to retry.
+        """
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None:
+            self.create_configmap(
                 namespace=namespace,
-                body=configmap,
-                _request_timeout=self._resolve_k8s_timeout(),
+                body=client.V1ConfigMap(
+                    metadata=client.V1ObjectMeta(name=name, labels=labels),
+                    data=data,
+                ),
             )
-        else:
-            # No issuers left, so delete the empty ConfigMap
-            # Preconditions make a concurrent addition fail with a conflict instead of being deleted
-            self.v1api.delete_namespaced_config_map(
-                configmap_name,
-                namespace,
+            return
+
+        # Replacing the object that was read keeps its resourceVersion, so a concurrent write fails with a conflict.
+        configmap.data = {**(configmap.data or {}), **data}
+        self.replace_configmap(name, configmap, namespace)
+
+    def delete_configmap_keys(
+        self,
+        name: str,
+        keys: list[str],
+        delete_if_empty: bool = False,
+        namespace: str = "",
+    ):
+        """
+        Remove the keys from the ConfigMap, deleting the ConfigMap itself when no keys are left and
+        delete_if_empty is set. A single attempt: a concurrent write fails with a conflict, which the caller
+        is expected to retry.
+        """
+        configmap = self.read_configmap(name, namespace)
+        if configmap is None or not set(keys) & set(configmap.data or {}):
+            return
+
+        remaining_data = {
+            key: value for key, value in configmap.data.items() if key not in keys
+        }
+        try:
+            if remaining_data or not delete_if_empty:
+                configmap.data = remaining_data
+                self.replace_configmap(name, configmap, namespace)
+                return
+
+            # The preconditions make a concurrent addition fail with a conflict instead of being deleted.
+            self.delete_configmap(
+                name,
+                namespace=namespace,
                 body=client.V1DeleteOptions(
                     preconditions=client.V1Preconditions(
                         resource_version=configmap.metadata.resource_version,
                         uid=configmap.metadata.uid,
                     )
                 ),
-                _request_timeout=self._resolve_k8s_timeout(),
             )
-        return configmap_name
-
-    @staticmethod
-    def get_project_trusted_issuers_configmap_name(project_name: str) -> str:
-        if not project_name:
-            raise mlrun.errors.MLRunInvalidArgumentError(
-                "Project name is required to resolve the trusted issuers ConfigMap name"
-            )
-        return f"{mlrun.mlconf.trusted_issuers.configmap_prefix}{project_name}"
-
-    @raise_for_status_code
-    def _store_project_trusted_issuer(
-        self,
-        configmap_name: str,
-        project_name: str,
-        issuer_name: str,
-        issuer_data: str,
-        namespace: str = "",
-    ):
-        namespace = self.resolve_namespace(namespace)
-        try:
-            configmap = self.v1api.read_namespaced_config_map(
-                configmap_name,
-                namespace,
-                _request_timeout=self._resolve_k8s_timeout(),
-            )
-        except k8s_client_rest.ApiException as exc:
-            if exc.status != http.HTTPStatus.NOT_FOUND.value:
-                raise
-            # If the ConfigMap doesn't exist, we'll simply create it.
-            self.v1api.create_namespaced_config_map(
-                namespace=namespace,
-                body=client.V1ConfigMap(
-                    kind="ConfigMap",
-                    metadata=client.V1ObjectMeta(
-                        name=configmap_name,
-                        # The project label lets project deletion remove it with the project's other ConfigMaps.
-                        labels={
-                            mlrun_constants.MLRunInternalLabels.project: project_name
-                        },
-                    ),
-                    data={issuer_name: issuer_data},
-                ),
-                _request_timeout=self._resolve_k8s_timeout(),
-            )
+        except mlrun.errors.MLRunNotFoundError:
+            # The ConfigMap was deleted concurrently, which is the outcome that was asked for.
             return
-
-        # Replacing the object that was read keeps its resourceVersion, so a concurrent write fails with a conflict.
-        configmap_data = configmap.data.copy() if configmap.data else {}
-        configmap_data[issuer_name] = issuer_data
-        configmap.data = configmap_data
-        self.v1api.replace_namespaced_config_map(
-            configmap_name,
-            namespace=namespace,
-            body=configmap,
-            _request_timeout=self._resolve_k8s_timeout(),
-        )
 
     @staticmethod
     def _hash_label(value: str) -> str:

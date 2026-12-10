@@ -848,7 +848,7 @@ default_config = {
     },
     "trusted_issuers": {
         # A project's trusted issuers ConfigMap prefix
-        "configmap_prefix": "mlrun-project-issuers-",
+        "configmap_prefix": "mlrun-project-issuers",
     },
     "feature_store": {
         "data_prefixes": {

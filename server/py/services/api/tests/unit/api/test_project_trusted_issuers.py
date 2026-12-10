@@ -84,7 +84,7 @@ def test_store_trusted_issuer(
     assert query_resource_permissions_mock.await_args.args[:4] == (
         mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
         PROJECT,
-        "okta",
+        "",
         mlrun.common.schemas.AuthorizationAction.store,
     )
     store_call.assert_called_once()
@@ -103,14 +103,14 @@ def test_get_trusted_issuer_full_access_by_permission(
     with unittest.mock.patch.object(
         services.api.crud.TrustedIssuers,
         "get_trusted_issuer",
-        return_value=mlrun.common.schemas.TrustedIssuerOut(name="okta"),
+        return_value=mlrun.common.schemas.TrustedIssuer(name="okta"),
     ) as get_call:
         response = client.get(f"{ISSUERS_PATH}/okta")
     assert response.status_code == HTTPStatus.OK.value
     assert response.json()["name"] == "okta"
     get_call.assert_called_once_with(PROJECT, "okta", full_access=has_full_access)
     query_project_permissions_mock.assert_awaited_once()
-    assert query_resource_permissions_mock.await_args.args[2] == "okta"
+    assert query_resource_permissions_mock.await_args.args[2] == ""
     assert query_resource_permissions_mock.await_args.kwargs == {
         "raise_on_forbidden": False
     }
@@ -260,7 +260,7 @@ def test_list_trusted_issuers_full_access_by_permission(
     with unittest.mock.patch.object(
         services.api.crud.TrustedIssuers,
         "list_trusted_issuers",
-        return_value=[mlrun.common.schemas.TrustedIssuerOut(name="okta")],
+        return_value=[mlrun.common.schemas.TrustedIssuer(name="okta")],
     ) as list_call:
         response = client.get(ISSUERS_PATH)
     assert response.status_code == HTTPStatus.OK.value

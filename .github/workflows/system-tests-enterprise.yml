@@ -242,6 +242,7 @@ jobs:
 
     - name: Extract git hashes from upstream and latest version
       id: git_upstream_info
+      shell: bash
       env:
         GH_TOKEN: ${{ steps.build-lookup-token.outputs.token }}
         MLRUN_BRANCH: ${{ steps.current-branch.outputs.name }}

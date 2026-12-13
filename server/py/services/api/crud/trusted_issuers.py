@@ -99,7 +99,14 @@ class TrustedIssuers(
             raise mlrun.errors.MLRunInvalidArgumentError(
                 "Project name is required to resolve the trusted issuers ConfigMap name"
             )
-        return f"{mlrun.mlconf.trusted_issuers.configmap_prefix}-{project}"
+        configmap_prefix = mlrun.mlconf.trusted_issuers.configmap_prefix.rstrip("-")
+        config_map_name = f"{configmap_prefix}-{project}"
+        mlrun.utils.helpers.verify_field_regex(
+            "trusted_issuers.configmap_name",
+            config_map_name,
+            mlrun.utils.regex.dns_1123_subdomain,
+        )
+        return config_map_name
 
     @staticmethod
     def _to_issuer_out(

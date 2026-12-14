@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Orca projects wire protocol, shared between MLRun's server-side Orca leader-proxy
-(server/py/framework/utils/clients/iguazio/v4.py) and MLRun's SDK-direct-to-Orca project client
+(server/py/framework/utils/clients/orca/v1.py) and MLRun's SDK-direct-to-Orca project client
 (mlrun/db/orca.py). Kept here rather than in either caller so neither implementation can drift
 from Orca's actual contract.
 """
@@ -24,7 +24,7 @@ import mlrun.common.schemas
 import mlrun.common.types
 import mlrun.errors
 
-# Orca's project endpoints - reached via the same iguazio_api_url used for auth/token operations. The
+# Orca's project endpoints - reached via the same orca_api_url used for auth/token operations. The
 # path is doubled ("projects/projects") because Orca's route registry combines the "projects"
 # subdomain with that subdomain's own "/projects" resource path.
 PROJECTS_ENDPOINT = "v1/projects/projects"

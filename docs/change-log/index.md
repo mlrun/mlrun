@@ -35,7 +35,7 @@ See a full description of KFP, Python, and the workflow engines in {ref}`local-r
 |-------|----------------------------------------------------------------------------|
 |ML-13203|The project members tab now shows the group's name when a group is a project member.|
 |NA|Group members now show the group name instead of the Keycloak ID.|
-|ML-13205|When MLRun is embedded in ORIS, navigating from any /projects page to an ORIS-owned route now goes to the target route (for example `/ home`), and MLRun unmounts.|
+|ML-13205|When the MLRun UI is embedded in another UI, navigating from any `/projects` page to another route now goes to the target route (for example `/ home`), and MLRun unmounts.|
 
 
 (v1-13-0)=

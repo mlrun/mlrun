@@ -3940,6 +3940,94 @@ class MlrunProject(ModelObj):
             self.metadata.name, provider=provider, secrets=env_vars
         )
 
+    def add_trusted_issuer(
+        self,
+        name: str,
+        issuer_url: str,
+        jwks_url: str | None = None,
+        audiences: list[str] | None = None,
+        identity_claim: str | None = None,
+    ):
+        """Add a trusted issuer to the project - an external identity provider whose tokens the project's
+        functions accept when deployed with ``with_http(authentication_mode="external", ...)``.
+        The change is applied immediately, not on :py:meth:`~MlrunProject.save`.
+        An issuer with the same name is replaced.
+
+        Example::
+
+            project.add_trusted_issuer(
+                name="okta",
+                issuer_url="https://example.okta.com",
+                audiences=["my-audience"],
+            )
+
+        :param name: The issuer name, used to select it on a function.
+        :param issuer_url: The issuer URL (``iss`` claim).
+        :param jwks_url: The issuer's JWKS URL. Defaults to the one discovered from ``issuer_url``.
+        :param audiences: Accepted token audiences.
+        :param identity_claim: The token claim that identifies the caller.
+        """
+        mlrun.db.get_run_db().store_trusted_issuer(
+            self.metadata.name,
+            mlrun.common.schemas.TrustedIssuer(
+                name=name,
+                issuer_url=issuer_url,
+                jwks_url=jwks_url,
+                audiences=audiences,
+                identity_claim=identity_claim,
+            ),
+        )
+
+    def update_trusted_issuer(
+        self,
+        name: str,
+        issuer_url: str,
+        jwks_url: str | None = None,
+        audiences: list[str] | None = None,
+        identity_claim: str | None = None,
+    ):
+        """Update a project trusted issuer. The issuer is replaced as a whole, so fields left out are
+        cleared. The change is applied immediately, not on :py:meth:`~MlrunProject.save`.
+
+        :param name: The issuer name.
+        :param issuer_url: The issuer URL (``iss`` claim).
+        :param jwks_url: The issuer's JWKS URL. Defaults to the one discovered from ``issuer_url``.
+        :param audiences: Accepted token audiences.
+        :param identity_claim: The token claim that identifies the caller.
+        """
+        self.add_trusted_issuer(
+            name=name,
+            issuer_url=issuer_url,
+            jwks_url=jwks_url,
+            audiences=audiences,
+            identity_claim=identity_claim,
+        )
+
+    def remove_trusted_issuer(self, name: str):
+        """Remove a trusted issuer from the project, applied immediately. Removing an issuer that
+        doesn't exist is not an error. An issuer still used by functions can't be removed.
+
+        :param name: The issuer name.
+        """
+        mlrun.db.get_run_db().delete_trusted_issuer(self.metadata.name, name)
+
+    def get_trusted_issuer(self, name: str) -> mlrun.common.schemas.TrustedIssuer:
+        """Get a project trusted issuer. Without full access to the project's trusted issuers,
+        only the issuer name is returned.
+
+        :param name: The issuer name.
+        :return: The trusted issuer.
+        """
+        return mlrun.db.get_run_db().get_trusted_issuer(self.metadata.name, name)
+
+    def list_trusted_issuers(self) -> list[mlrun.common.schemas.TrustedIssuer]:
+        """List the project's trusted issuers. Without full access to the project's trusted issuers,
+        only the issuer names are returned.
+
+        :return: The project's trusted issuers.
+        """
+        return mlrun.db.get_run_db().list_trusted_issuers(self.metadata.name)
+
     def get_param(self, key: str, default=None):
         """get project param by key"""
         if self.spec.params:

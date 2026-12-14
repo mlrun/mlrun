@@ -16,6 +16,7 @@
 # currently we are running it in the integration tests CI step so adding this file for unit tests for the httpdb
 import enum
 import io
+import json
 import unittest.mock
 
 import pytest
@@ -24,6 +25,7 @@ import requests_mock
 import urllib3.exceptions
 
 import mlrun.artifacts.base
+import mlrun.common.schemas
 import mlrun.config
 import mlrun.db.httpdb
 from mlrun.common.types import AuthenticationMode
@@ -638,3 +640,85 @@ def _background_task(state: str, error: str | None = None) -> dict:
         "spec": {},
         "status": {"state": state, "error": error},
     }
+
+
+@pytest.fixture
+def api_call_db() -> mlrun.db.httpdb.HTTPRunDB:
+    db = mlrun.db.httpdb.HTTPRunDB("https://fake-url")
+    db.api_call = unittest.mock.Mock()
+    return db
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        mlrun.common.schemas.TrustedIssuer(
+            name="okta", issuer_url="https://okta.example.com", audiences=["aud"]
+        ),
+        {
+            "name": "okta",
+            "issuer_url": "https://okta.example.com",
+            "audiences": ["aud"],
+        },
+    ],
+)
+def test_store_trusted_issuer(api_call_db, issuer):
+    api_call_db.store_trusted_issuer("proj", issuer)
+
+    method, path, _ = api_call_db.api_call.call_args.args
+    assert (method, path) == ("POST", "projects/proj/trusted-issuers")
+    # Unset optional fields are left out of the request.
+    assert json.loads(api_call_db.api_call.call_args.kwargs["body"]) == {
+        "name": "okta",
+        "issuer_url": "https://okta.example.com",
+        "audiences": ["aud"],
+    }
+
+
+def test_list_trusted_issuers(api_call_db):
+    api_call_db.api_call.return_value.json.return_value = [{"name": "a"}, {"name": "b"}]
+
+    issuers = api_call_db.list_trusted_issuers("proj")
+
+    assert api_call_db.api_call.call_args.args[:2] == (
+        "GET",
+        "projects/proj/trusted-issuers",
+    )
+    assert issuers == [
+        mlrun.common.schemas.TrustedIssuer(name="a"),
+        mlrun.common.schemas.TrustedIssuer(name="b"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        (
+            {"name": "okta", "issuer_url": "https://okta.example.com"},
+            mlrun.common.schemas.TrustedIssuer(
+                name="okta", issuer_url="https://okta.example.com"
+            ),
+        ),
+        # A caller without full access gets the name only.
+        ({"name": "okta"}, mlrun.common.schemas.TrustedIssuer(name="okta")),
+    ],
+)
+def test_get_trusted_issuer(api_call_db, response, expected):
+    api_call_db.api_call.return_value.json.return_value = response
+
+    issuer = api_call_db.get_trusted_issuer("proj", "okta")
+
+    assert api_call_db.api_call.call_args.args[:2] == (
+        "GET",
+        "projects/proj/trusted-issuers/okta",
+    )
+    assert issuer == expected
+
+
+def test_delete_trusted_issuer(api_call_db):
+    api_call_db.delete_trusted_issuer("proj", "okta")
+
+    assert api_call_db.api_call.call_args.args[:2] == (
+        "DELETE",
+        "projects/proj/trusted-issuers/okta",
+    )

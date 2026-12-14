@@ -673,6 +673,30 @@ class RunDBInterface(ABC):
         pass
 
     @abstractmethod
+    def store_trusted_issuer(
+        self,
+        project: str,
+        issuer: Union[mlrun.common.schemas.TrustedIssuer, dict],
+    ):
+        pass
+
+    @abstractmethod
+    def list_trusted_issuers(
+        self, project: str
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
+        pass
+
+    @abstractmethod
+    def get_trusted_issuer(
+        self, project: str, name: str
+    ) -> mlrun.common.schemas.TrustedIssuer:
+        pass
+
+    @abstractmethod
+    def delete_trusted_issuer(self, project: str, name: str):
+        pass
+
+    @abstractmethod
     def create_model_endpoint(
         self,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,

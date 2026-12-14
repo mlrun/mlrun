@@ -30,6 +30,7 @@ See a full description of KFP, Python, and the workflow engines in {ref}`local-r
 (v1-13-1)=
 ## v1.13.1 (December 2026)
 
+### Closed issues
 | ID    |Description                                                                 |
 |-------|----------------------------------------------------------------------------|
 |ML-13203|The project members tab now shows the group's name when a group is a project member.|

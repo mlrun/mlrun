@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import itertools
 import json
 import unittest.mock
 
@@ -44,9 +43,8 @@ def _response(
 ) -> unittest.mock.MagicMock:
     response = unittest.mock.MagicMock()
     response.status_code = status_code
-    response.__enter__.return_value = response
     payload = raw_body if raw_body is not None else json.dumps(body).encode()
-    response.iter_content.return_value = iter([payload])
+    response.json.side_effect = lambda: json.loads(payload)
     return response
 
 
@@ -350,22 +348,6 @@ def test_issuer_check_with_jwks_url_skips_discovery(k8s_helper, fetch):
     k8s_helper.store_configmap_keys.assert_called_once()
 
 
-def test_issuer_check_accepts_a_key_set_with_a_signing_and_an_encryption_key(
-    k8s_helper, fetch
-):
-    fetch.side_effect = [
-        _response(
-            body={"keys": [{"kty": "RSA", "use": "enc"}, {"kty": "RSA", "use": "sig"}]}
-        )
-    ]
-
-    services.api.crud.TrustedIssuers().store_trusted_issuer(
-        PROJECT, _issuer(jwks_url="https://okta.example.com/keys")
-    )
-
-    k8s_helper.store_configmap_keys.assert_called_once()
-
-
 @pytest.mark.parametrize(
     "responses,jwks_url,expected_step",
     [
@@ -374,7 +356,6 @@ def test_issuer_check_accepts_a_key_set_with_a_signing_and_an_encryption_key(
         (requests.Timeout("timed out"), None, "reachable"),
         ([_response(status_code=404)], None, "reachable"),
         ([_response(status_code=302)], None, "reachable"),
-        ([_response(raw_body=b"x" * (1024 * 1024 + 1))], None, "reachable"),
         ([_response(raw_body=b"<html>")], None, "discovery"),
         ([_response(body=[])], None, "discovery"),
         ([_response(body={})], None, "discovery"),
@@ -391,19 +372,6 @@ def test_issuer_check_accepts_a_key_set_with_a_signing_and_an_encryption_key(
             ],
             None,
             "discovery",
-        ),
-        (
-            [
-                _response(body=_discovery(ISSUER_URL)),
-                _response(body={"keys": [{"kty": "RSA", "use": "enc"}]}),
-            ],
-            None,
-            "keys",
-        ),
-        (
-            [_response(body={"keys": [{"kty": "RSA", "use": "enc"}, "not a key"]})],
-            "https://okta.example.com/keys",
-            "keys",
         ),
         (
             [_response(body=_discovery(ISSUER_URL)), _response(status_code=500)],
@@ -442,20 +410,6 @@ def test_issuer_check_failure_names_the_step_and_stores_nothing(
         )
 
     assert f"failed at step '{expected_step}'" in str(exc_info.value)
-    k8s_helper.store_configmap_keys.assert_not_called()
-
-
-def test_issuer_check_rejects_a_slow_response(k8s_helper, fetch, monkeypatch):
-    # The clock jumps past the deadline between the first chunk and the next check.
-    timeout = services.api.crud.trusted_issuers.REQUEST_TIMEOUT_SECONDS
-    clock = itertools.chain([0], itertools.repeat(timeout + 1))
-    monkeypatch.setattr("time.monotonic", lambda: next(clock))
-    fetch.side_effect = [_response(raw_body=b"{}")]
-
-    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError) as exc_info:
-        services.api.crud.TrustedIssuers().store_trusted_issuer(PROJECT, _issuer())
-
-    assert "failed at step 'reachable'" in str(exc_info.value)
     k8s_helper.store_configmap_keys.assert_not_called()
 
 

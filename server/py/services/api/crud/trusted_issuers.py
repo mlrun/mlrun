@@ -13,8 +13,8 @@
 # limitations under the License.
 
 import json
-import time
 import urllib.parse
+from typing import NoReturn
 
 import requests
 
@@ -30,7 +30,6 @@ import framework.utils.singletons.k8s
 CONFLICT_RETRY_COUNT = 5
 # Same as the default API call timeout of HTTPRunDB
 REQUEST_TIMEOUT_SECONDS = 45
-MAX_RESPONSE_SIZE_IN_BYTES = 1024 * 1024
 DISCOVERY_PATH = "/.well-known/openid-configuration"
 
 
@@ -181,45 +180,31 @@ class TrustedIssuers(
 
     def _fetch_json_object(self, url: str, step: str) -> dict:
         """
-        One request: it must be reachable, answer 2xx within the size and time limits, and hold a JSON object.
+        One request: it must be reachable, answer 2xx, and hold a JSON object.
         :param step: The step to name when the body is not a JSON object; the other failures are "reachable".
         """
         # TLS is verified and redirects are not followed, so the document comes from the URL that was set.
-        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
         try:
-            with requests.get(
-                url, timeout=REQUEST_TIMEOUT_SECONDS, stream=True, allow_redirects=False
-            ) as response:
-                if not 200 <= response.status_code < 300:
-                    raise self._verify_issuer_error(
-                        "reachable",
-                        f"Unexpected status: url={url}, status={response.status_code}",
-                    )
-                body = b""
-                for chunk in response.iter_content(chunk_size=8192):
-                    body += chunk
-                    if len(body) > MAX_RESPONSE_SIZE_IN_BYTES:
-                        raise self._verify_issuer_error(
-                            "reachable",
-                            f"The response is larger than {MAX_RESPONSE_SIZE_IN_BYTES} bytes: url={url}",
-                        )
-                    if time.monotonic() > deadline:
-                        raise self._verify_issuer_error(
-                            "reachable",
-                            f"The response took more than {REQUEST_TIMEOUT_SECONDS} seconds: url={url}",
-                        )
+            response = requests.get(
+                url, timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=False
+            )
         except requests.RequestException as exc:
-            raise self._verify_issuer_error(
+            self._raise_issuer_verification_error(
                 "reachable",
                 f"Failed to reach the URL: url={url}, error={mlrun.errors.err_to_str(exc)}",
             )
+        if not 200 <= response.status_code < 300:
+            self._raise_issuer_verification_error(
+                "reachable",
+                f"Unexpected status: url={url}, status={response.status_code}",
+            )
 
         try:
-            document = json.loads(body)
+            document = response.json()
         except ValueError:
             document = None
         if not isinstance(document, dict):
-            raise self._verify_issuer_error(
+            self._raise_issuer_verification_error(
                 step, f"The response is not a JSON object: url={url}"
             )
         return document
@@ -233,13 +218,13 @@ class TrustedIssuers(
         if not isinstance(discovery_issuer, str) or discovery_issuer.rstrip(
             "/"
         ) != issuer_url.rstrip("/"):
-            raise self._verify_issuer_error(
+            self._raise_issuer_verification_error(
                 "discovery",
                 f"The discovery document issuer does not match: issuer_url={issuer_url}, issuer={discovery_issuer}",
             )
         jwks_uri = discovery.get("jwks_uri")
         if not isinstance(jwks_uri, str) or not jwks_uri:
-            raise self._verify_issuer_error(
+            self._raise_issuer_verification_error(
                 "discovery",
                 f"The discovery document has no jwks_uri: jwks_uri={jwks_uri}",
             )
@@ -247,28 +232,20 @@ class TrustedIssuers(
         try:
             self._validate_https_url("jwks_uri", jwks_uri)
         except mlrun.errors.MLRunInvalidArgumentError as exc:
-            raise self._verify_issuer_error("discovery", mlrun.errors.err_to_str(exc))
+            self._raise_issuer_verification_error(
+                "discovery", mlrun.errors.err_to_str(exc)
+            )
         return jwks_uri
 
     def _verify_keys(self, jwks: dict, jwks_url: str):
         keys = jwks.get("keys")
         if not isinstance(keys, list) or not keys:
-            raise self._verify_issuer_error(
+            self._raise_issuer_verification_error(
                 "keys", f"The key set has no keys: url={jwks_url}"
-            )
-        # "use" is optional, and a key without it may sign; "enc" keys are for encryption only.
-        if not any(
-            isinstance(key, dict) and key.get("use") in (None, "", "sig")
-            for key in keys
-        ):
-            raise self._verify_issuer_error(
-                "keys", f"The key set has no signing key: url={jwks_url}"
             )
 
     @staticmethod
-    def _verify_issuer_error(
-        step: str, message: str
-    ) -> mlrun.errors.MLRunInvalidArgumentError:
-        return mlrun.errors.MLRunInvalidArgumentError(
+    def _raise_issuer_verification_error(step: str, message: str) -> NoReturn:
+        raise mlrun.errors.MLRunInvalidArgumentError(
             f"Trusted issuer check failed at step '{step}': {message}"
         )

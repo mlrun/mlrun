@@ -24,6 +24,7 @@ import mlrun.errors
 import services.api.crud
 
 PROJECT = "my-project"
+AUTH_INFO = mlrun.common.schemas.AuthInfo()
 
 
 @pytest.fixture
@@ -34,6 +35,15 @@ def k8s_helper(monkeypatch: pytest.MonkeyPatch) -> unittest.mock.MagicMock:
         "framework.utils.singletons.k8s.get_k8s_helper", lambda *a, **k: helper
     )
     return helper
+
+
+@pytest.fixture(autouse=True)
+def nuclio_client(monkeypatch: pytest.MonkeyPatch) -> unittest.mock.MagicMock:
+    mlrun.mlconf.nuclio_version = "1.18.1"
+    client = unittest.mock.MagicMock()
+    client.count_functions_using_issuer.return_value = 0
+    monkeypatch.setattr("framework.utils.clients.nuclio.Client", lambda: client)
+    return client
 
 
 def _issuer(name: str = "okta", **kwargs) -> mlrun.common.schemas.TrustedIssuer:
@@ -250,7 +260,7 @@ def test_store_trusted_issuer_does_not_retry_other_errors(k8s_helper):
 
 
 def test_delete_trusted_issuer_deletes_the_configmap_when_it_was_the_last(k8s_helper):
-    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a")
+    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a", AUTH_INFO)
 
     k8s_helper.delete_configmap_keys.assert_called_once_with(
         name=f"{mlrun.mlconf.trusted_issuers.configmap_prefix}-{PROJECT}",
@@ -265,9 +275,51 @@ def test_delete_trusted_issuer_retries_on_conflict(k8s_helper):
         None,
     ]
 
-    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a")
+    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a", AUTH_INFO)
 
     assert k8s_helper.delete_configmap_keys.call_count == 2
+
+
+def test_delete_trusted_issuer_checks_the_functions_count(k8s_helper, nuclio_client):
+    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a", AUTH_INFO)
+
+    nuclio_client.count_functions_using_issuer.assert_called_once_with(
+        PROJECT, "a", AUTH_INFO
+    )
+    k8s_helper.delete_configmap_keys.assert_called_once()
+
+
+def test_delete_trusted_issuer_in_use_is_rejected(k8s_helper, nuclio_client):
+    nuclio_client.count_functions_using_issuer.return_value = 2
+
+    with pytest.raises(mlrun.errors.MLRunConflictError, match="in use by 2 functions"):
+        services.api.crud.TrustedIssuers().delete_trusted_issuer(
+            PROJECT, "a", AUTH_INFO
+        )
+
+    k8s_helper.delete_configmap_keys.assert_not_called()
+
+
+def test_delete_trusted_issuer_keeps_the_issuer_when_nuclio_fails(
+    k8s_helper, nuclio_client
+):
+    nuclio_client.count_functions_using_issuer.side_effect = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        services.api.crud.TrustedIssuers().delete_trusted_issuer(
+            PROJECT, "a", AUTH_INFO
+        )
+
+    k8s_helper.delete_configmap_keys.assert_not_called()
+
+
+def test_delete_trusted_issuer_skips_the_check_on_old_nuclio(k8s_helper, nuclio_client):
+    mlrun.mlconf.nuclio_version = "1.18.0"
+
+    services.api.crud.TrustedIssuers().delete_trusted_issuer(PROJECT, "a", AUTH_INFO)
+
+    nuclio_client.count_functions_using_issuer.assert_not_called()
+    k8s_helper.delete_configmap_keys.assert_called_once()
 
 
 @pytest.mark.parametrize("project", ["", None])
@@ -276,7 +328,7 @@ def test_empty_project_name_is_rejected(k8s_helper, project):
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
         trusted_issuers.store_trusted_issuer(project, _issuer())
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
-        trusted_issuers.delete_trusted_issuer(project, "okta")
+        trusted_issuers.delete_trusted_issuer(project, "okta", AUTH_INFO)
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
         trusted_issuers.list_trusted_issuers(project)
     k8s_helper.read_configmap_data.assert_not_called()

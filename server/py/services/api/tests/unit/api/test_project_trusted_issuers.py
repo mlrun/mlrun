@@ -143,7 +143,8 @@ def test_delete_trusted_issuer(
     ) as delete_call:
         response = client.delete(f"{ISSUERS_PATH}/okta")
     assert response.status_code == HTTPStatus.NO_CONTENT.value
-    delete_call.assert_called_once_with(PROJECT, "okta")
+    delete_call.assert_called_once()
+    assert delete_call.call_args.args[:2] == (PROJECT, "okta")
     assert (
         query_resource_permissions_mock.await_args.args[3]
         == mlrun.common.schemas.AuthorizationAction.delete

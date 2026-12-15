@@ -215,6 +215,24 @@ class Client(
         response_body = response.json()
         return response_body["dashboard"]["label"]
 
+    def count_functions_using_issuer(
+        self,
+        project: str,
+        issuer_name: str,
+        auth_info: mlrun.common.schemas.AuthInfo = None,
+    ) -> int:
+        response = self._send_request_to_api(
+            "GET",
+            "functions",
+            auth_info=auth_info,
+            headers={
+                "x-nuclio-project-name": project,
+                "x-nuclio-issuer-name": issuer_name,
+                "x-nuclio-counter": "true",
+            },
+        )
+        return response.json()["count"]
+
     def _get_project_from_nuclio(
         self, name, auth_info: mlrun.common.schemas.AuthInfo = None
     ):

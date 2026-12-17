@@ -15,7 +15,7 @@
 import re
 import typing
 
-import orjson
+import meteorjson
 
 import mlrun.common.schemas
 import mlrun.lists
@@ -133,10 +133,10 @@ class WebhookNotification(NotificationBase):
 
     @property
     def _encoder(self):
-        return lambda body: orjson.dumps(
+        return lambda body: meteorjson.dumps(
             body,
-            option=orjson.OPT_NAIVE_UTC
-            | orjson.OPT_SERIALIZE_NUMPY
-            | orjson.OPT_NON_STR_KEYS
-            | orjson.OPT_SORT_KEYS,
+            option=meteorjson.OPT_NAIVE_UTC
+            | meteorjson.OPT_SERIALIZE_NUMPY
+            | meteorjson.OPT_NON_STR_KEYS
+            | meteorjson.OPT_SORT_KEYS,
         ).decode()

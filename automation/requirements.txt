@@ -11,4 +11,4 @@ coloredlogs~=15.0
 # Revisit once that's fixed upstream.
 sqlalchemy~=2.0.0
 sqlalchemy-utils~=0.41.2
-orjson>=3.9.15, <4
+meteorjson>=3.13.0, <4

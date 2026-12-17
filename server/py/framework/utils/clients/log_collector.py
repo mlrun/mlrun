@@ -68,6 +68,18 @@ class LogCollectorErrorRegex:
         ]
 
 
+_attempt_suffix_regex = re.compile(r"-attempt-\d+$")
+
+
+def strip_attempt_suffix(logs_run_uid: str) -> str:
+    """
+    The log collector holds a retried run under "<uid>-attempt-N", while the DB holds the plain uid.
+    :param logs_run_uid: The run uid as known by the log collector
+    :return: The run uid as stored in the DB
+    """
+    return _attempt_suffix_regex.sub("", logs_run_uid)
+
+
 class LogCollectorClient(
     framework.utils.clients.protocols.grpc.BaseGRPCClient,
     metaclass=mlrun.utils.singleton.Singleton,

@@ -123,7 +123,10 @@ async def delete_trusted_issuer(
         auth_info,
     )
     await run_in_threadpool(
-        services.api.crud.TrustedIssuers().delete_trusted_issuer, project, name
+        services.api.crud.TrustedIssuers().delete_trusted_issuer,
+        project,
+        name,
+        auth_info,
     )
     return fastapi.Response(status_code=HTTPStatus.NO_CONTENT.value)
 

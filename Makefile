@@ -43,6 +43,10 @@ MLRUN_SKIP_COMPILE_SCHEMAS ?=
 INCLUDE_PYTHON_VERSION_SUFFIX ?=
 MLRUN_PIP_VERSION ?= 26.2
 MLRUN_UV_VERSION ?= 0.12.9
+# Full patch Python for `uv pip compile` of Docker locks. Dockerfiles sync with the
+# image interpreter (3.11.16+), not MLRUN_PYTHON_VERSION (3.11). A minor-only compile
+# emits soupsieve<3.11.5 pins that scanners flag even though images never install them.
+MLRUN_DOCKER_LOCK_PYTHON_VERSION ?= 3.11.16
 MLRUN_UV_IMAGE ?= ghcr.io/astral-sh/uv:$(MLRUN_UV_VERSION)
 MLRUN_CACHE_DATE ?= $(shell date +%s)
 # empty by default, can be set to something like "tag-name" which will cause to:
@@ -1093,6 +1097,7 @@ upgrade-mlrun-api-deps-lock: ## Upgrade mlrun-api locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun-api/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun-api/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-mlrun-deps-lock
@@ -1102,6 +1107,7 @@ upgrade-mlrun-mlrun-deps-lock: ## Upgrade mlrun-mlrun locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-gpu-deps-lock
@@ -1111,6 +1117,7 @@ upgrade-mlrun-gpu-deps-lock: ## Upgrade mlrun-gpu locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/gpu/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-jupyter-deps-lock
@@ -1120,6 +1127,7 @@ upgrade-mlrun-jupyter-deps-lock: ## Upgrade mlrun-jupyter locked requirements fi
 		extras-requirements.txt \
 		dockerfiles/jupyter/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/jupyter/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-test-client-deps-lock
@@ -1154,6 +1162,7 @@ upgrade-mlrun-kfp-deps-lock: ## Upgrade mlrun-kfp locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun-kfp/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun-kfp/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-deps-lock

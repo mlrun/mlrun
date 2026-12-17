@@ -1,6 +1,6 @@
 [project]
 name = "mlrun-pipelines-kfp-v1-8"
-version = "0.9.0"
+version = "0.9.1"
 description = "MLRun Pipelines adapter package for providing KFP 1.8 compatibility"
 readme = "README.md"
 requires-python = ">=3.11, <3.12"
@@ -12,6 +12,7 @@ keywords = ["mlrun", "kfp"]
 urls = { homepage = "https://github.com/mlrun/mlrun" }
 dependencies = [
   "inflection>=0.5.1",
+  "meteorjson>=3.13.0, <4",
   "kfp_server_api~=1.8"
 ]
 

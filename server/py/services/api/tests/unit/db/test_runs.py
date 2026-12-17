@@ -479,6 +479,61 @@ class TestRuns(TestDatabaseBase):
         # Update running expected to remove end time
         assert "end_time" not in run["status"]
 
+    @pytest.mark.parametrize(
+        "stored_state, stored_with, expected_state",
+        [
+            # a run that is being aborted is not brought back to life by a job that was still starting
+            ("aborting", "running", "aborting"),
+            ("aborting", "pending", "aborting"),
+            ("aborting", "created", "aborting"),
+            ("aborted", "running", "aborted"),
+            # a terminal state, or the abort finishing, is still stored
+            ("aborting", "aborted", "aborted"),
+            ("aborting", "error", "error"),
+            ("aborting", "completed", "completed"),
+            ("aborted", "completed", "completed"),
+            # states that are not an abort are stored as before
+            ("completed", "running", "running"),
+            ("running", "pending", "pending"),
+        ],
+    )
+    def test_store_run_does_not_override_abortion_state_with_non_terminal_state(
+        self, stored_state, stored_with, expected_state
+    ):
+        project, _, uid, iteration, _ = self._create_new_run(state=stored_state)
+
+        self._create_new_run(state=stored_with)
+
+        run = self._db.read_run(self._db_session, uid, project, iteration)
+        assert run["status"]["state"] == expected_state
+        listed = self._db.list_runs(self._db_session, project=project, uid=uid)
+        assert listed[0]["status"]["state"] == expected_state
+
+    def test_run_aborted_before_its_pod_started_stays_aborting_when_the_pod_stores_it(
+        self,
+    ):
+        # The abort flow: the run is created, the abort marks it aborting, and only then the job pod starts and its
+        # MLClientCtx stores the run with state running
+        project, _, uid, iteration, run = self._create_new_run(
+            state=mlrun.common.runtimes.constants.RunStates.pending
+        )
+        self._db.update_run(
+            self._db_session,
+            {"status.state": mlrun.common.runtimes.constants.RunStates.aborting},
+            uid,
+            project,
+            iteration,
+        )
+
+        run["status"]["state"] = mlrun.common.runtimes.constants.RunStates.running
+        self._db.store_run(self._db_session, run, uid, project, iter=iteration)
+
+        stored = self._db.read_run(self._db_session, uid, project, iteration)
+        assert (
+            stored["status"]["state"]
+            == mlrun.common.runtimes.constants.RunStates.aborting
+        )
+
     def test_consecutive_completed_update_requests(self):
         project, name, uid, iteration, run = self._create_new_run(
             state=mlrun.common.runtimes.constants.RunStates.completed

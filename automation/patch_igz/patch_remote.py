@@ -349,7 +349,7 @@ class MLRunPatcher:
             # which then translates to registry.com/mlrun/mlrun/mlrun. so when we trim the "mlrun/" from registry
             # it will translate to registry.com/mlrun/mlrun as expected.
             # note: the images would still be pushed to the input registry (e.g registry.com/mlrun).
-            mlrun_images_registry = image_registry.rstrip("/").rstrip("/mlrun")
+            mlrun_images_registry = image_registry.rstrip("/").removesuffix("/mlrun")
             env_vars.append(
                 {"name": "MLRUN_IMAGES_REGISTRY", "value": mlrun_images_registry}
             )

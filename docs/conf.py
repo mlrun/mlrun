@@ -224,6 +224,8 @@ linkcheck_ignore = [
     # open ai often blocks access and returns 403
     r"https:\/\/platform\.openai\.com\/.*",
     r"https:\/\/openai\.com\/.*",
+    # iguazio.com home page blocks automated requests and returns 403
+    r"https:\/\/www\.iguazio\.com\/?$",
     # Single links to ignore
     "./workflow.py",
     "http://workflow.py",

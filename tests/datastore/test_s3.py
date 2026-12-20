@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable, Iterator
 from unittest.mock import Mock, patch
 
 import botocore.exceptions
 import pytest
 
+import mlrun.datastore
+import mlrun.datastore.datastore_profile
+import mlrun.datastore.spark_utils
 import mlrun.errors
 from mlrun.datastore.s3 import S3Store, _BytesLikeStream
 
@@ -367,6 +371,279 @@ class TestS3StoreGetStorageOptions:
             storage_options = store.get_storage_options()
 
         assert storage_options["anon"] is True
+
+
+class TestS3StoreGetSparkOptions:
+    """Tests for ML-13206: Spark options for S3 targets and sources carry the endpoint
+    URL of a datastore profile, and never promote an ambient (env) or run-wide (store
+    manager) endpoint to an explicit Spark option.
+    """
+
+    bucket = "ml-13206-bucket"
+    endpoint_url = "https://s3.us-east-2.amazonaws.com/"
+    ambient_endpoint_url = "http://minio.ambient.example:9000"
+    run_wide_endpoint_url = "http://minio.run-wide.example:9000"
+
+    @pytest.fixture(autouse=True)
+    def isolated_store_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # plain s3:// stores are cached in the shared store manager, and its secrets
+        # are never cleared, so start each test from an empty cache and secrets
+        monkeypatch.setattr(mlrun.datastore.store_manager, "_stores", {})
+        monkeypatch.setattr(mlrun.datastore.store_manager, "_secrets", {})
+
+    @pytest.fixture
+    def profile_url(self) -> Iterator[str]:
+        profile_name = "ml_13206_s3_prof"
+        profile = mlrun.datastore.datastore_profile.DatastoreProfileS3(
+            name=profile_name,
+            access_key_id="placeholder-key-id",
+            secret_key="placeholder-secret",
+            bucket=self.bucket,
+            endpoint_url=self.endpoint_url,
+        )
+        mlrun.datastore.datastore_profile.register_temporary_client_datastore_profile(
+            profile
+        )
+        yield f"ds://{profile_name}"
+        mlrun.datastore.datastore_profile.remove_temporary_client_datastore_profile(
+            profile_name
+        )
+
+    @pytest.mark.parametrize(
+        "spark_options_getter",
+        [
+            lambda url: mlrun.datastore.ParquetTarget(
+                path=f"{url}/some/dir"
+            ).get_spark_options(),
+            lambda url: mlrun.datastore.CSVTarget(
+                path=f"{url}/some/file.csv"
+            ).get_spark_options(),
+            lambda url: mlrun.datastore.ParquetSource(
+                path=f"{url}/some/file.parquet"
+            ).get_spark_options(),
+            lambda url: mlrun.datastore.CSVSource(
+                path=f"{url}/some/file.csv"
+            ).get_spark_options(),
+        ],
+        ids=["parquet_target", "csv_target", "parquet_source", "csv_source"],
+    )
+    def test_profile_endpoint_url_in_spark_options(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        profile_url: str,
+        spark_options_getter: Callable[[str], dict],
+    ) -> None:
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", self.ambient_endpoint_url)
+        monkeypatch.setitem(
+            mlrun.datastore.store_manager._secrets,
+            "AWS_ENDPOINT_URL_S3",
+            self.run_wide_endpoint_url,
+        )
+
+        spark_options = spark_options_getter(profile_url)
+
+        bucket_prefix = f"spark.hadoop.fs.s3a.bucket.{self.bucket}"
+        assert spark_options[f"{bucket_prefix}.access.key"] == "placeholder-key-id"
+        assert spark_options[f"{bucket_prefix}.secret.key"] == "placeholder-secret"
+        assert spark_options.get(f"{bucket_prefix}.endpoint") == self.endpoint_url
+        assert "spark.hadoop.fs.s3a.endpoint" not in spark_options
+
+    def test_no_endpoint_option_from_ambient_env_endpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", self.ambient_endpoint_url)
+
+        spark_options = self._get_plain_s3_spark_options(monkeypatch=monkeypatch)
+
+        self._assert_keys_without_endpoint(spark_options=spark_options)
+
+    def test_no_endpoint_option_from_store_manager_endpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+        monkeypatch.setitem(
+            mlrun.datastore.store_manager._secrets,
+            "AWS_ENDPOINT_URL_S3",
+            self.run_wide_endpoint_url,
+        )
+
+        spark_options = self._get_plain_s3_spark_options(monkeypatch=monkeypatch)
+
+        self._assert_keys_without_endpoint(spark_options=spark_options)
+
+    def test_no_endpoint_option_without_endpoint_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AWS_ENDPOINT_URL_S3", raising=False)
+
+        spark_options = self._get_plain_s3_spark_options(monkeypatch=monkeypatch)
+
+        self._assert_keys_without_endpoint(spark_options=spark_options)
+
+    def _get_plain_s3_spark_options(self, monkeypatch: pytest.MonkeyPatch) -> dict:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "placeholder-key-id")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "placeholder-secret")
+        return mlrun.datastore.ParquetTarget(
+            path=f"s3://{self.bucket}/some/dir"
+        ).get_spark_options()
+
+    def _assert_keys_without_endpoint(self, spark_options: dict) -> None:
+        bucket_prefix = f"spark.hadoop.fs.s3a.bucket.{self.bucket}"
+        assert spark_options[f"{bucket_prefix}.access.key"] == "placeholder-key-id"
+        assert spark_options[f"{bucket_prefix}.secret.key"] == "placeholder-secret"
+        assert not [key for key in spark_options if key.endswith(".endpoint")]
+
+
+class TestSparkSessionUpdateHadoopOptionsConflicts:
+    """Tests for the conflict check of spark_session_update_hadoop_options: an S3A
+    endpoint that differs from the preset value only by one trailing slash at the
+    service root keeps the preset value, and any other difference still conflicts.
+    """
+
+    bucket_endpoint_key = "fs.s3a.bucket.ml-13206-bucket.endpoint"
+    global_endpoint_key = "fs.s3a.endpoint"
+
+    @pytest.mark.parametrize(
+        "key", [bucket_endpoint_key, global_endpoint_key], ids=["bucket", "global"]
+    )
+    @pytest.mark.parametrize(
+        "preset_value, new_value",
+        [
+            (
+                "https://s3.us-east-2.amazonaws.com",
+                "https://s3.us-east-2.amazonaws.com/",
+            ),
+            (
+                "https://s3.us-east-2.amazonaws.com/",
+                "https://s3.us-east-2.amazonaws.com",
+            ),
+            ("http://minio.example:9000", "http://minio.example:9000/"),
+        ],
+        ids=["new_has_slash", "preset_has_slash", "http_with_port"],
+    )
+    def test_root_trailing_slash_keeps_preset_endpoint(
+        self, key: str, preset_value: str, new_value: str
+    ) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(conf={key: preset_value})
+
+        non_hadoop_options = (
+            mlrun.datastore.spark_utils.spark_session_update_hadoop_options(
+                session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+                spark_options={f"spark.hadoop.{key}": new_value, "other": "value"},
+            )
+        )
+
+        assert non_hadoop_options == {"other": "value"}
+        assert hadoop_conf.conf == {key: preset_value}
+        assert hadoop_conf.set_keys == []
+
+    @pytest.mark.parametrize(
+        "key, preset_value, new_value",
+        [
+            (
+                bucket_endpoint_key,
+                "https://s3.us-east-2.amazonaws.com",
+                "https://s3.us-west-1.amazonaws.com/",
+            ),
+            (
+                bucket_endpoint_key,
+                "https://host.example/path",
+                "https://host.example/path/",
+            ),
+            (
+                global_endpoint_key,
+                "https://host.example/path/",
+                "https://host.example/path",
+            ),
+            (bucket_endpoint_key, "https://host.example", "https://host.example//"),
+            (bucket_endpoint_key, "http://host.example", "https://host.example/"),
+            (
+                bucket_endpoint_key,
+                "https://host.example?a=b",
+                "https://host.example?a=b/",
+            ),
+            (bucket_endpoint_key, "https://host.example#a", "https://host.example#a/"),
+            (bucket_endpoint_key, "host.example", "host.example/"),
+            ("fs.oss.endpoint", "https://host.example", "https://host.example/"),
+            (
+                "fs.s3a.bucket.ml-13206-bucket.assumed.role.sts.endpoint",
+                "https://host.example",
+                "https://host.example/",
+            ),
+            (
+                "fs.s3a.bucket.ml-13206-bucket.access.key",
+                "https://host.example",
+                "https://host.example/",
+            ),
+        ],
+        ids=[
+            "different_host",
+            "non_root_path_new_has_slash",
+            "non_root_path_preset_has_slash",
+            "double_slash",
+            "different_scheme",
+            "query",
+            "fragment",
+            "no_scheme",
+            "other_connector_endpoint",
+            "s3a_non_bucket_endpoint_key",
+            "s3a_non_endpoint_key",
+        ],
+    )
+    def test_other_differences_still_conflict(
+        self, key: str, preset_value: str, new_value: str
+    ) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(conf={key: preset_value})
+
+        with pytest.raises(mlrun.errors.MLRunInvalidArgumentError, match="conflict"):
+            mlrun.datastore.spark_utils.spark_session_update_hadoop_options(
+                session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+                spark_options={f"spark.hadoop.{key}": new_value},
+            )
+        assert hadoop_conf.conf == {key: preset_value}
+
+    def test_identical_and_unset_endpoints_are_set(self) -> None:
+        endpoint_url = "https://s3.us-east-2.amazonaws.com/"
+        hadoop_conf = _FakeHadoopConfiguration(
+            conf={self.bucket_endpoint_key: endpoint_url}
+        )
+
+        mlrun.datastore.spark_utils.spark_session_update_hadoop_options(
+            session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+            spark_options={
+                f"spark.hadoop.{self.bucket_endpoint_key}": endpoint_url,
+                f"spark.hadoop.{self.global_endpoint_key}": endpoint_url,
+            },
+        )
+
+        assert hadoop_conf.conf == {
+            self.bucket_endpoint_key: endpoint_url,
+            self.global_endpoint_key: endpoint_url,
+        }
+        assert hadoop_conf.set_keys == [
+            self.bucket_endpoint_key,
+            self.global_endpoint_key,
+        ]
+
+
+class _FakeHadoopConfiguration:
+    def __init__(self, conf: dict[str, str]) -> None:
+        self.conf = conf
+        self.set_keys = []
+
+    def get(self, key: str, default=None):
+        return self.conf.get(key, default)
+
+    def set(self, key: str, value: str) -> None:
+        self.set_keys.append(key)
+        self.conf[key] = value
+
+
+class _FakeSparkSession:
+    def __init__(self, hadoop_conf: _FakeHadoopConfiguration) -> None:
+        jsc = Mock()
+        jsc.hadoopConfiguration.return_value = hadoop_conf
+        self.sparkContext = Mock(_jsc=jsc)
 
 
 def test_bytes_like_stream_lifecycle():

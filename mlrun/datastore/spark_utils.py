@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from typing import Union
 
 import mlrun
 from mlrun.features import Entity
+
+_S3A_ENDPOINT_KEY_PATTERN = re.compile(r"fs\.s3a\.(bucket\.[^.]+\.)?endpoint")
+_ROOT_URL_PATTERN = re.compile(r"https?://[^/?#]+")
 
 
 def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str]:
@@ -27,6 +31,11 @@ def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str
             key = key[len("spark.hadoop.") :]
             original_value = hadoop_conf.get(key, None)
             if original_value and original_value != value:
+                if _is_equivalent_s3a_endpoint(
+                    key=key, value_a=original_value, value_b=value
+                ):
+                    # keep the preset endpoint, it differs only by a root trailing slash
+                    continue
                 raise mlrun.errors.MLRunInvalidArgumentError(
                     f"The 'spark.hadoop.{key}' value is in conflict due to a discrepancy "
                     "with a previously established setting.\n"
@@ -64,3 +73,18 @@ def check_special_columns_exists(
             f"label_column is missing from dataframe during ingestion. label_column: {label_column}. "
             f"{cases_message}"
         )
+
+
+def _is_equivalent_s3a_endpoint(key: str, value_a: str, value_b: str) -> bool:
+    """Check whether two values of an S3A endpoint key are the same service root URL,
+    one of them with a single trailing slash (e.g. "https://host" and "https://host/").
+
+    :param key:     Hadoop configuration key, without the "spark.hadoop." prefix.
+    :param value_a: One endpoint value.
+    :param value_b: The other endpoint value.
+    :return: True if the key is an S3A endpoint key and the values are equivalent.
+    """
+    if not _S3A_ENDPOINT_KEY_PATTERN.fullmatch(key):
+        return False
+    shorter, longer = sorted([value_a, value_b], key=len)
+    return longer == f"{shorter}/" and bool(_ROOT_URL_PATTERN.fullmatch(shorter))

@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import meteorjson
 import yaml
-from orjson import orjson
 
 import mlrun
 from mlrun_pipelines.common.helpers import PROJECT_ANNOTATION
@@ -91,7 +91,7 @@ class PipelineProviderMixin:
     def resolve_error_from_pipeline(pipeline):
         if pipeline.run.status in [RunStatuses.error, RunStatuses.failed]:
             # status might not be available just yet
-            workflow_status = orjson.loads(
+            workflow_status = meteorjson.loads(
                 pipeline.pipeline_runtime.workflow_manifest
             ).get("status", {})
             for node in workflow_status.get("nodes", {}).values():

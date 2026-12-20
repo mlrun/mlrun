@@ -52,6 +52,7 @@ def nuclio_client(monkeypatch: pytest.MonkeyPatch) -> unittest.mock.MagicMock:
     )
     return client
 
+
 def _response(
     status_code: int = 200, body=None, raw_body: bytes | None = None
 ) -> unittest.mock.MagicMock:

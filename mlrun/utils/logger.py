@@ -24,7 +24,7 @@ from sys import stdout
 from traceback import format_exception
 from typing import IO, Union
 
-import orjson
+import meteorjson
 import pydantic.v1
 
 from mlrun import errors
@@ -52,12 +52,12 @@ class _BaseFormatter(logging.Formatter):
                     except Exception as exc:
                         raise TypeError from exc
 
-        return orjson.dumps(
+        return meteorjson.dumps(
             json_object,
-            option=orjson.OPT_NAIVE_UTC
-            | orjson.OPT_SERIALIZE_NUMPY
-            | orjson.OPT_NON_STR_KEYS
-            | orjson.OPT_SORT_KEYS,
+            option=meteorjson.OPT_NAIVE_UTC
+            | meteorjson.OPT_SERIALIZE_NUMPY
+            | meteorjson.OPT_NON_STR_KEYS
+            | meteorjson.OPT_SORT_KEYS,
             default=default,
         ).decode()
 
@@ -213,7 +213,7 @@ class HumanReadableExtendedFormatter(HumanReadableFormatter):
                 formatted_val = (
                     val
                     if isinstance(val, str)
-                    else str(orjson.loads(self._json_dump(val)))
+                    else str(meteorjson.loads(self._json_dump(val)))
                 )
                 return (
                     formatted_val.replace("\n", "\n\t\t")

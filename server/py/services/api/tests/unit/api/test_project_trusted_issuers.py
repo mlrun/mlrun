@@ -138,13 +138,19 @@ def test_delete_trusted_issuer(
     ensure_project_mock,
     query_resource_permissions_mock,
 ):
-    with unittest.mock.patch.object(
-        services.api.crud.TrustedIssuers, "delete_trusted_issuer"
-    ) as delete_call:
+    with (
+        unittest.mock.patch.object(
+            services.api.crud.TrustedIssuers, "verify_issuer_not_in_use"
+        ) as verify_call,
+        unittest.mock.patch.object(
+            services.api.crud.TrustedIssuers, "delete_trusted_issuer"
+        ) as delete_call,
+    ):
         response = client.delete(f"{ISSUERS_PATH}/okta")
     assert response.status_code == HTTPStatus.NO_CONTENT.value
-    delete_call.assert_called_once()
-    assert delete_call.call_args.args[:2] == (PROJECT, "okta")
+    verify_call.assert_awaited_once()
+    assert verify_call.await_args.args[:2] == (PROJECT, "okta")
+    delete_call.assert_called_once_with(PROJECT, "okta")
     assert (
         query_resource_permissions_mock.await_args.args[3]
         == mlrun.common.schemas.AuthorizationAction.delete

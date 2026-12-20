@@ -24,7 +24,7 @@ import mlrun.utils.helpers
 import mlrun.utils.regex
 import mlrun.utils.singleton
 
-import framework.utils.clients.nuclio
+import framework.utils.clients.async_nuclio
 import framework.utils.singletons.k8s
 
 CONFLICT_RETRY_COUNT = 5
@@ -79,9 +79,7 @@ class TrustedIssuers(
         self,
         project: str,
         name: str,
-        auth_info: mlrun.common.schemas.AuthInfo,
     ):
-        self._verify_issuer_not_in_use(project, name, auth_info)
         mlrun.utils.helpers.run_with_retry(
             retry_count=CONFLICT_RETRY_COUNT,
             func=framework.utils.singletons.k8s.get_k8s_helper().delete_configmap_keys,
@@ -92,7 +90,7 @@ class TrustedIssuers(
             delete_if_empty=True,
         )
 
-    def _verify_issuer_not_in_use(
+    async def verify_issuer_not_in_use(
         self, project: str, name: str, auth_info: mlrun.common.schemas.AuthInfo
     ):
         if not mlrun.runtimes.nuclio.function.validate_nuclio_version_compatibility(
@@ -107,11 +105,12 @@ class TrustedIssuers(
             )
             return
         try:
-            functions_count = (
-                framework.utils.clients.nuclio.Client().count_functions_using_issuer(
-                    project, name, auth_info
+            async with framework.utils.clients.async_nuclio.Client(
+                auth_info
+            ) as nuclio_client:
+                functions_count = await nuclio_client.count_functions_using_issuer(
+                    project, name
                 )
-            )
         except Exception as exc:
             mlrun.utils.logger.error(
                 "Failed to count the functions that use the trusted issuer",

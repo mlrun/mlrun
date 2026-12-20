@@ -122,11 +122,11 @@ async def delete_trusted_issuer(
         mlrun.common.schemas.AuthorizationAction.delete,
         auth_info,
     )
+    await services.api.crud.TrustedIssuers().verify_issuer_not_in_use(
+        project, name, auth_info
+    )
     await run_in_threadpool(
-        services.api.crud.TrustedIssuers().delete_trusted_issuer,
-        project,
-        name,
-        auth_info,
+        services.api.crud.TrustedIssuers().delete_trusted_issuer, project, name
     )
     return fastapi.Response(status_code=HTTPStatus.NO_CONTENT.value)
 

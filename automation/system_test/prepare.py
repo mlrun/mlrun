@@ -27,7 +27,7 @@ import urllib.parse
 from typing import Union
 
 import click
-import orjson
+import meteorjson
 import paramiko
 import yaml
 
@@ -325,7 +325,7 @@ class SystemTestPreparer:
         Returns:
             Base64-encoded JSON string
         """
-        return base64.b64encode(orjson.dumps(data)).decode()
+        return base64.b64encode(meteorjson.dumps(data)).decode()
 
     def _prepare_env_remote(self):
         self._run_command(

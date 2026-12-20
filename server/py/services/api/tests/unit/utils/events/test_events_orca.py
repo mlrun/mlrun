@@ -33,7 +33,7 @@ import mlrun.utils
 from mlrun.utils.logger import context_id_var
 
 import framework.utils.clients.service_account_token
-import services.api.utils.events.iguazio_v4 as iguazio_v4_events
+import services.api.utils.events.orca as orca_events
 
 SA_TOKEN = "sa-token"
 CTX_ID = "test-context-id"
@@ -65,7 +65,7 @@ def service_account_token(monkeypatch):
 
 @pytest.fixture
 def orca(httpserver: pytest_httpserver.HTTPServer):
-    mlrun.mlconf.iguazio_api_url = httpserver.url_for("").rstrip("/")
+    mlrun.mlconf.orca_api_url = httpserver.url_for("").rstrip("/")
     yield httpserver
     httpserver.check_assertions()
 
@@ -75,7 +75,7 @@ def unreachable_orca():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mlrun.mlconf.iguazio_api_url = f"http://127.0.0.1:{port}"
+    mlrun.mlconf.orca_api_url = f"http://127.0.0.1:{port}"
 
 
 @pytest.fixture
@@ -793,7 +793,7 @@ def test_emit_redirect_logs_warning(orca, client, warning_log, status):
 
 @pytest.mark.parametrize("ssl_verify", [True, False])
 def test_emit_request_options(client, ssl_verify):
-    mlrun.mlconf.iguazio_api_ssl_verify = ssl_verify
+    mlrun.mlconf.orca_api_ssl_verify = ssl_verify
     with unittest.mock.patch.object(
         requests.Session, "request", autospec=True
     ) as request:
@@ -833,12 +833,10 @@ def test_emit_retries_failed_connections(unreachable_orca, warning_log):
     warning_log.assert_called_once()
 
 
-def _make_client(
-    service_name: str = "api", role: str = "chief"
-) -> iguazio_v4_events.Client:
+def _make_client(service_name: str = "api", role: str = "chief") -> orca_events.Client:
     mlrun.mlconf.services.service_name = service_name
     mlrun.mlconf.httpdb.clusterization.role = role
-    return iguazio_v4_events.Client()
+    return orca_events.Client()
 
 
 def _published_body(orca: pytest_httpserver.HTTPServer, client, event) -> dict:

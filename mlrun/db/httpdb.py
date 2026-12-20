@@ -58,7 +58,7 @@ from mlrun_pipelines.utils import compile_pipeline
 from ..artifacts import Artifact
 from ..common.schemas import AlertActivations
 from ..common.schemas.model_monitoring import FunctionSummary
-from ..config import config
+from ..config import config, resolve_deprecated_authentication_mode
 from ..datastore.datastore_profile import DatastoreProfile2Json
 from ..feature_store import FeatureSet, FeatureVector
 from ..lists import ArtifactList, RunList
@@ -698,10 +698,20 @@ class HTTPRunDB(RunDBInterface):
                         prefix,
                         store_prefix_value,
                     )
-            config.httpdb.authentication.mode = (
-                server_cfg.get("authentication_mode")
-                or config.httpdb.authentication.mode
-            )
+            # the server may still send the deprecated "iguazio-v4" value to support older clients. That is the
+            # server's remap and not a user setting, so it is read as "orca" without a warning. A locally
+            # configured "iguazio-v4" does warn.
+            # TODO: Remove "iguazio-v4" in 1.16.0
+            server_mode = server_cfg.get("authentication_mode")
+            if server_mode:
+                mode = resolve_deprecated_authentication_mode(server_mode, warn=False)
+            else:
+                mode = resolve_deprecated_authentication_mode(
+                    config.httpdb.authentication.mode
+                )
+            config.httpdb.authentication.mode = mode
+            # the mode is only known now, so shared deprecated keys that were skipped at load can warn
+            config.warn_on_deprecated_keys()
             config.httpdb.projects.leader = (
                 server_cfg.get("projects_leader") or config.httpdb.projects.leader
             )
@@ -712,10 +722,7 @@ class HTTPRunDB(RunDBInterface):
             )
 
             # Iguazio V4 OAuth token config auto-initialization
-            if (
-                config.httpdb.authentication.mode
-                == mlrun.common.types.AuthenticationMode.IGUAZIO_V4.value
-            ):
+            if config.is_orca_mode():
                 if not config.auth_with_oauth_token.token_file:
                     # runtimes
                     if mlrun.utils.helpers.is_running_in_runtime():
@@ -786,7 +793,7 @@ class HTTPRunDB(RunDBInterface):
 
         self._init_token_provider_from_env()
 
-        if config.is_iguazio_v4_mode() and config.auth_with_oauth_token.enabled:
+        if config.is_orca_mode() and config.auth_with_oauth_token.enabled:
             mlrun.secrets.sync_secret_tokens()
         return self
 
@@ -3579,8 +3586,8 @@ class HTTPRunDB(RunDBInterface):
         this client can't determine on its own.
         """
         if not (
-            mlrun.mlconf.is_iguazio_v4_mode()
-            and mlrun.mlconf.iguazio_api_url
+            mlrun.mlconf.is_orca_mode()
+            and mlrun.mlconf.orca_api_url
             and mlrun.mlconf.httpdb.projects.leader == "orca"
         ):
             return None
@@ -3796,6 +3803,79 @@ class HTTPRunDB(RunDBInterface):
             error_message,
             params=params,
         )
+
+    def store_trusted_issuer(
+        self,
+        project: str,
+        issuer: Union[mlrun.common.schemas.TrustedIssuer, dict],
+    ):
+        """Create or update (by name) a project trusted issuer - an external identity provider whose
+        tokens the project's functions accept.
+
+        :param project: The project name.
+        :param issuer: The issuer, as a :py:class:`~mlrun.common.schemas.TrustedIssuer` or an equivalent dict.
+            Example::
+
+                db.store_trusted_issuer(
+                    "project1",
+                    mlrun.common.schemas.TrustedIssuer(
+                        name="okta",
+                        issuer_url="https://example.okta.com",
+                        audiences=["my-audience"],
+                    ),
+                )
+        """
+        if isinstance(issuer, dict):
+            issuer = mlrun.common.schemas.TrustedIssuer(**issuer)
+        path = f"projects/{project}/trusted-issuers"
+        error_message = f"Failed storing trusted issuer {project}/{issuer.name}"
+        self.api_call(
+            mlrun.common.types.HTTPMethod.POST,
+            path,
+            error_message,
+            body=dict_to_json(issuer.dict(exclude_none=True)),
+        )
+
+    def list_trusted_issuers(
+        self, project: str
+    ) -> list[mlrun.common.schemas.TrustedIssuer]:
+        """List the project's trusted issuers. Callers without full access to the project's trusted issuers
+        get the issuer names only.
+
+        :param project: The project name.
+        :return: The project's trusted issuers.
+        """
+        path = f"projects/{project}/trusted-issuers"
+        error_message = f"Failed listing trusted issuers of project {project}"
+        response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
+        return [
+            mlrun.common.schemas.TrustedIssuer(**issuer) for issuer in response.json()
+        ]
+
+    def get_trusted_issuer(
+        self, project: str, name: str
+    ) -> mlrun.common.schemas.TrustedIssuer:
+        """Get a project trusted issuer. Callers without full access to the project's trusted issuers
+        get the issuer name only.
+
+        :param project: The project name.
+        :param name: The issuer name.
+        :return: The trusted issuer.
+        """
+        path = f"projects/{project}/trusted-issuers/{name}"
+        error_message = f"Failed getting trusted issuer {project}/{name}"
+        response = self.api_call(mlrun.common.types.HTTPMethod.GET, path, error_message)
+        return mlrun.common.schemas.TrustedIssuer(**response.json())
+
+    def delete_trusted_issuer(self, project: str, name: str):
+        """Delete a project trusted issuer. Deleting an issuer that doesn't exist is not an error.
+
+        :param project: The project name.
+        :param name: The issuer name.
+        """
+        path = f"projects/{project}/trusted-issuers/{name}"
+        error_message = f"Failed deleting trusted issuer {project}/{name}"
+        self.api_call(mlrun.common.types.HTTPMethod.DELETE, path, error_message)
 
     def get_model_endpoint_monitoring_metrics(
         self,

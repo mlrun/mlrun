@@ -296,6 +296,8 @@ class SQLDB(DBInterface):
         # Do not lock run as it may cause deadlocks
         run = self._get_run(session, uid, project, iter)
         now = datetime.now(UTC)
+        if run:
+            self._keep_abortion_state(run, run_data)
         if not run:
             run = Run(
                 name=run_data["metadata"]["name"],
@@ -790,6 +792,26 @@ class SQLDB(DBInterface):
             now = datetime.now(UTC)
         run_record.updated = now
         run_dict.setdefault("status", {})["last_update"] = now.isoformat()
+
+    @staticmethod
+    def _keep_abortion_state(run_record: Run, run_dict: dict):
+        """
+        A run that is aborting or aborted keeps that state when a client stores the run again with a state that is
+        not terminal, e.g. a job pod that was still starting when the abort was requested and initializes its context
+        with "running". Otherwise the abort is lost and the run looks like it is running.
+        """
+        abortion_states = mlrun.common.runtimes.constants.RunStates.abortion_states()
+        terminal_states = mlrun.common.runtimes.constants.RunStates.terminal_states()
+        new_state = run_state(run_dict)
+        if run_record.state in abortion_states and new_state not in terminal_states:
+            logger.debug(
+                "Keeping the abortion state of a run stored with a non terminal state",
+                uid=run_record.uid,
+                project=run_record.project,
+                stored_state=run_record.state,
+                new_state=new_state,
+            )
+            run_dict.setdefault("status", {})["state"] = run_record.state
 
     @staticmethod
     def _update_run_state(run_record: Run, run_dict: dict):

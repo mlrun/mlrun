@@ -28,7 +28,7 @@ from collections.abc import Generator
 
 import kfp_server_api
 import kubernetes as k8s
-import orjson
+import meteorjson
 import yaml
 
 import mlrun.common.schemas
@@ -351,7 +351,7 @@ class Client(
         if experiment_id is not None:
             return self._experiment_api.get_experiment(id=experiment_id)
 
-        filter_json = orjson.dumps(
+        filter_json = meteorjson.dumps(
             {
                 "predicates": [
                     {
@@ -751,7 +751,7 @@ class Client(
         )
 
         for project_name in project_names:
-            filter_json = orjson.dumps(
+            filter_json = meteorjson.dumps(
                 {
                     "predicates": [
                         {
@@ -815,7 +815,7 @@ class Client(
                     workflow=pipeline_obj,
                     enable_caching=enable_caching,
                 )
-            pipeline_json_string = orjson.dumps(pipeline_obj).decode()
+            pipeline_json_string = meteorjson.dumps(pipeline_obj).decode()
 
         api_params: list[kfp_server_api.ApiParameter] = [
             kfp_server_api.ApiParameter(
@@ -823,7 +823,7 @@ class Client(
                 value=(
                     str(value)
                     if not isinstance(value, list | dict)
-                    else orjson.dumps(value).decode()
+                    else meteorjson.dumps(value).decode()
                 ),
             )
             for key, value in params.items()
@@ -1077,4 +1077,4 @@ def create_list_runs_filter(
     final_filter_object = {"predicates": preserved_predicates + new_predicates}
     if not final_filter_object["predicates"]:
         return ""
-    return orjson.dumps(final_filter_object).decode()
+    return meteorjson.dumps(final_filter_object).decode()

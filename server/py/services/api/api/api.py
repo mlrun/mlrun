@@ -46,6 +46,7 @@ from services.api.api.endpoints import (
     operations,
     pipelines,
     project_secrets,
+    project_trusted_issuers,
     projects,
     projects_follower,
     projects_v2,
@@ -142,6 +143,11 @@ api_router.include_router(
 api_router.include_router(
     project_secrets.router,
     tags=["project-secrets"],
+    dependencies=[Depends(deps.authenticate_request)],
+)
+api_router.include_router(
+    project_trusted_issuers.router,
+    tags=["project-trusted-issuers"],
     dependencies=[Depends(deps.authenticate_request)],
 )
 api_router.include_router(

@@ -37,6 +37,8 @@ NUCLIO_DELETE_FUNCTIONS_WITH_API_GATEWAYS_HEADER = (
 )
 NUCLIO_FUNCTIONS_ENDPOINT_TEMPLATE = "/api/functions/{function}"
 NUCLIO_PROJECT_NAME_HEADER = "X-Nuclio-Project-Name"
+NUCLIO_ISSUER_NAME_HEADER = "X-Nuclio-Issuer-Name"
+NUCLIO_COUNTER_HEADER = "X-Nuclio-Counter"
 
 
 class Client:
@@ -202,6 +204,21 @@ class Client:
             json=payload,
             headers=headers,
         )
+
+    async def count_functions_using_issuer(
+        self, project_name: str, issuer_name: str
+    ) -> int:
+        response = await self._send_request_to_api(
+            method="GET",
+            path=NUCLIO_FUNCTIONS_ENDPOINT_TEMPLATE.format(function=""),
+            error_message="Failed to count the functions that use the trusted issuer",
+            headers={
+                NUCLIO_PROJECT_NAME_HEADER: project_name,
+                NUCLIO_ISSUER_NAME_HEADER: issuer_name,
+                NUCLIO_COUNTER_HEADER: "true",
+            },
+        )
+        return response["count"]
 
     def _set_iguazio_labels(self, nuclio_object, project_name):
         nuclio_object.metadata.labels[

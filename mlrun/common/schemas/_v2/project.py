@@ -64,6 +64,16 @@ class ProjectMonitoringSpec(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="allow")
 
 
+class TrustedIssuer(pydantic.BaseModel):
+    """Only ``name`` is set in a response to a caller without trusted-issuers permission."""
+
+    name: str
+    issuer_url: str | None = None
+    jwks_url: str | None = None
+    audiences: list[str] | None = None
+    identity_claim: str | None = None
+
+
 class ProjectSpec(pydantic.BaseModel):
     description: str | None = None
     owner: str | None = None

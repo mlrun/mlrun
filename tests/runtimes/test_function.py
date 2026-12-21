@@ -219,6 +219,63 @@ def test_with_http_authentication_creds_non_basic_rejected(monkeypatch):
         )
 
 
+def test_with_http_authentication_external(monkeypatch):
+    monkeypatch.setattr(
+        mlrun.mlconf.httpdb.nuclio, "function_authentication_enabled", True
+    )
+    monkeypatch.setattr(mlrun.mlconf, "nuclio_version", "1.18.0")
+    function: mlrun.runtimes.RemoteRuntime = mlrun.new_function("test", kind="nuclio")
+    function.with_http(
+        authentication_mode=mlrun.common.schemas.HTTPTriggerAuthenticationMode.external,
+        authentication_issuer="okta",
+    )
+
+    attributes = function.spec.config["spec.triggers.http"]["attributes"]
+    assert attributes["authenticationMode"] == "external"
+    assert attributes["authentication"] == {"external": {"issuer": "okta"}}
+
+
+def test_with_http_authentication_external_requires_min_nuclio_version(monkeypatch):
+    monkeypatch.setattr(
+        mlrun.mlconf.httpdb.nuclio, "function_authentication_enabled", True
+    )
+    monkeypatch.setattr(mlrun.mlconf, "nuclio_version", "1.17.5")
+    function: mlrun.runtimes.RemoteRuntime = mlrun.new_function("test", kind="nuclio")
+    with pytest.raises(mlrun.errors.MLRunIncompatibleVersionError, match="1.18.0"):
+        function.with_http(
+            authentication_mode=mlrun.common.schemas.HTTPTriggerAuthenticationMode.external,
+            authentication_issuer="okta",
+        )
+
+
+def test_with_http_authentication_external_missing_issuer(monkeypatch):
+    monkeypatch.setattr(
+        mlrun.mlconf.httpdb.nuclio, "function_authentication_enabled", True
+    )
+    monkeypatch.setattr(mlrun.mlconf, "nuclio_version", "1.18.0")
+    function: mlrun.runtimes.RemoteRuntime = mlrun.new_function("test", kind="nuclio")
+    with pytest.raises(
+        mlrun.errors.MLRunInvalidArgumentError, match="authentication_issuer"
+    ):
+        function.with_http(
+            authentication_mode=mlrun.common.schemas.HTTPTriggerAuthenticationMode.external
+        )
+
+
+def test_with_http_authentication_issuer_non_external_rejected(monkeypatch):
+    monkeypatch.setattr(
+        mlrun.mlconf.httpdb.nuclio, "function_authentication_enabled", True
+    )
+    function: mlrun.runtimes.RemoteRuntime = mlrun.new_function("test", kind="nuclio")
+    with pytest.raises(
+        mlrun.errors.MLRunInvalidArgumentError, match="only valid for 'external'"
+    ):
+        function.with_http(
+            authentication_mode=mlrun.common.schemas.HTTPTriggerAuthenticationMode.api,
+            authentication_issuer="okta",
+        )
+
+
 def test_nuclio_deploy_set_token_name():
     function: mlrun.runtimes.RemoteRuntime = mlrun.new_function("tst", kind="nuclio")
     db = mlrun.get_run_db()

@@ -65,6 +65,16 @@ AWS_SECRET_ACCESS_KEY:
 # optional for temporary credentials:
 AWS_SESSION_TOKEN:
 
+# S3 datastore profile for test_spark_operator_s3 (Spark operator ingest between two buckets
+# of an S3-compatible store, e.g. MinIO). The source and target buckets must be different.
+MLRUN_SYSTEM_TESTS_S3_PROFILE_ENDPOINT_URL:
+MLRUN_SYSTEM_TESTS_S3_PROFILE_ACCESS_KEY_ID:
+MLRUN_SYSTEM_TESTS_S3_PROFILE_SECRET_KEY:
+MLRUN_SYSTEM_TESTS_S3_PROFILE_SOURCE_BUCKET:
+MLRUN_SYSTEM_TESTS_S3_PROFILE_TARGET_BUCKET:
+# optional: the Spark function image for test_spark_operator_s3 (default: the deployed default Spark image)
+MLRUN_SYSTEM_TESTS_SPARK_FUNCTION_IMAGE:
+
 # GCS
 # Path to Google credentials file (in JSON format)
 GOOGLE_APPLICATION_CREDENTIALS:

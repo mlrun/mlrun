@@ -21,16 +21,21 @@ import requests
 import mlrun.common.constants as mlrun_constants
 import mlrun.common.schemas
 import mlrun.errors
+import mlrun.runtimes.nuclio.function
+import mlrun.utils
 import mlrun.utils.helpers
 import mlrun.utils.regex
 import mlrun.utils.singleton
 
+import framework.utils.clients.async_nuclio
 import framework.utils.singletons.k8s
 
 CONFLICT_RETRY_COUNT = 5
 # Same as the default API call timeout of HTTPRunDB
 REQUEST_TIMEOUT_SECONDS = 45
 DISCOVERY_PATH = "/.well-known/openid-configuration"
+# First Nuclio version whose function list can count the functions that use an issuer
+MIN_NUCLIO_VERSION_FOR_ISSUER_USAGE_COUNT = "1.18.1"
 
 
 class TrustedIssuers(
@@ -91,6 +96,40 @@ class TrustedIssuers(
             # No issuers left, so the empty ConfigMap is deleted.
             delete_if_empty=True,
         )
+
+    async def verify_issuer_not_in_use(
+        self, project: str, name: str, auth_info: mlrun.common.schemas.AuthInfo
+    ):
+        if not mlrun.runtimes.nuclio.function.validate_nuclio_version_compatibility(
+            MIN_NUCLIO_VERSION_FOR_ISSUER_USAGE_COUNT
+        ):
+            mlrun.utils.logger.warning(
+                "Nuclio is not compatible with counting the functions that use the trusted issuer, skipping the check",
+                project=project,
+                name=name,
+                nuclio_version=mlrun.mlconf.nuclio_version,
+                min_nuclio_version=MIN_NUCLIO_VERSION_FOR_ISSUER_USAGE_COUNT,
+            )
+            return
+        try:
+            async with framework.utils.clients.async_nuclio.Client(
+                auth_info
+            ) as nuclio_client:
+                functions_count = await nuclio_client.count_functions_using_issuer(
+                    project, name
+                )
+        except Exception as exc:
+            mlrun.utils.logger.error(
+                "Failed to count the functions that use the trusted issuer",
+                project=project,
+                name=name,
+                error=mlrun.errors.err_to_str(exc),
+            )
+            raise
+        if functions_count > 0:
+            raise mlrun.errors.MLRunConflictError(
+                f"Trusted issuer is in use by {functions_count} functions"
+            )
 
     def _read_stored_issuers(self, project: str) -> dict[str, str]:
         return (

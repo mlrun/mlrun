@@ -55,6 +55,8 @@ jobs:
           # use the major.minor from go.mod but let setup-go resolve the latest patch,
           # so lint/test always run on the same patch used to build the log-collector image
           go-version: ${{ steps.go-version.outputs.version }}
+          # without this, setup-go uses whatever patch is cached on the runner, which can lag behind
+          check-latest: true
           cache-dependency-path: "server/go/go.sum"
           cache: true
       - name: Install protobuf compiler

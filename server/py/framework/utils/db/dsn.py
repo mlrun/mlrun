@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlpar
 
 import mlrun
 import mlrun.common.db.dialects
+import mlrun.common.helpers
 import mlrun.utils.helpers
 
 
@@ -72,22 +73,14 @@ class Dsn:
         final “@” in the authority component) so that urlparse() will not split
         on reserved characters such as '#', '?', '|', '<', etc.
         """
-        if "://" not in dsn or "@" not in dsn:
+        url_parts = mlrun.common.helpers.split_url_user_info(dsn)
+        if not url_parts:  # no credentials section
             return dsn
-        scheme, url_after_scheme = dsn.split("://", 1)
-        # split on the *last* “@” to tolerate raw “@” inside the password
-        userinfo, _, host_port = url_after_scheme.rpartition("@")
-        if not userinfo:  # no credentials section
-            return dsn
-        if ":" in userinfo:
-            user, pwd = userinfo.split(":", 1)
-            encoded_userinfo = (
-                f"{quote(user, safe=self._SAFE_USERINFO_CHARS)}:"
-                f"{quote(pwd, safe=self._SAFE_USERINFO_CHARS)}"
-            )
-        else:
-            encoded_userinfo = quote(userinfo, safe=self._SAFE_USERINFO_CHARS)
-        return f"{scheme}://{encoded_userinfo}@{host_port}"
+        encoded_userinfo = quote(url_parts.username, safe=self._SAFE_USERINFO_CHARS)
+        if url_parts.password is not None:
+            encoded_password = quote(url_parts.password, safe=self._SAFE_USERINFO_CHARS)
+            encoded_userinfo = f"{encoded_userinfo}:{encoded_password}"
+        return f"{url_parts.scheme}://{encoded_userinfo}@{url_parts.location}"
 
     def is_valid(self) -> bool:
         """

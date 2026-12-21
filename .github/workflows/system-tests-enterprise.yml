@@ -242,6 +242,7 @@ jobs:
 
     - name: Extract git hashes from upstream and latest version
       id: git_upstream_info
+      shell: bash
       env:
         GH_TOKEN: ${{ steps.build-lookup-token.outputs.token }}
         MLRUN_BRANCH: ${{ steps.current-branch.outputs.name }}
@@ -664,6 +665,12 @@ jobs:
         LATEST_SYSTEM_TEST_DATA_CLUSTER_IP: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_IP }}
         LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_USERNAME }}
         LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_PASSWORD: ${{ secrets.LATEST_SYSTEM_TEST_DATA_CLUSTER_SSH_PASSWORD }}
+        MLRUN_SYSTEM_TESTS_SMTP_HOST: ${{ secrets.SMTP_HOST }}
+        MLRUN_SYSTEM_TESTS_SMTP_PORT: ${{ secrets.SMTP_PORT }}
+        MLRUN_SYSTEM_TESTS_SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+        MLRUN_SYSTEM_TESTS_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        MLRUN_SYSTEM_TESTS_SMTP_FROM: ${{ secrets.SMTP_FROM }}
+        MLRUN_SYSTEM_TESTS_SMTP_TO: ${{ secrets.SYSTEM_TESTS_SLACK_EMAIL }}
       run: |
         . venv/bin/activate
         MLRUN_SYSTEM_TESTS_GITHUB_RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \

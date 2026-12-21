@@ -43,6 +43,10 @@ MLRUN_SKIP_COMPILE_SCHEMAS ?=
 INCLUDE_PYTHON_VERSION_SUFFIX ?=
 MLRUN_PIP_VERSION ?= 26.2
 MLRUN_UV_VERSION ?= 0.12.9
+# Full patch Python used by `uv pip compile` for the mlrun, mlrun-api and mlrun-kfp locks.
+# Must not exceed the Python patch version of the base images, which install the lock with the
+# real interpreter version. A minor-only version (3.11) adds markers for Python < 3.11.5.
+MLRUN_DOCKER_LOCK_PYTHON_VERSION ?= 3.11.16
 MLRUN_UV_IMAGE ?= ghcr.io/astral-sh/uv:$(MLRUN_UV_VERSION)
 MLRUN_CACHE_DATE ?= $(shell date +%s)
 # empty by default, can be set to something like "tag-name" which will cause to:
@@ -1093,6 +1097,7 @@ upgrade-mlrun-api-deps-lock: ## Upgrade mlrun-api locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun-api/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun-api/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-mlrun-deps-lock
@@ -1102,6 +1107,7 @@ upgrade-mlrun-mlrun-deps-lock: ## Upgrade mlrun-mlrun locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-gpu-deps-lock
@@ -1154,6 +1160,7 @@ upgrade-mlrun-kfp-deps-lock: ## Upgrade mlrun-kfp locked requirements file
 		extras-requirements.txt \
 		dockerfiles/mlrun-kfp/requirements.txt \
 		$(MLRUN_UV_UPGRADE_FLAG) \
+		--python-version $(MLRUN_DOCKER_LOCK_PYTHON_VERSION) \
 		--output-file dockerfiles/mlrun-kfp/locked-requirements.txt
 
 .PHONY: upgrade-mlrun-deps-lock

@@ -601,12 +601,18 @@ def test_create_project_orca_leader_local_write_failure(
     ],
     ids=["action-failed", "timeout"],
 )
+@pytest.mark.parametrize(
+    "store_error",
+    [None, mlrun.errors.MLRunNotFoundError("Project project-name not found")],
+    ids=["fields-saved", "fields-not-saved"],
+)
 def test_orca_leader_create_waited_for_but_not_completed_raises(
     db: sqlalchemy.orm.Session,
     projects_follower: framework.utils.projects.follower.Member,
     monkeypatch: pytest.MonkeyPatch,
     method: str,
     leader_result: bool | Exception,
+    store_error: Exception | None,
 ):
     leader_client = _mock_orca_leader(projects_follower)
     leader_call = getattr(leader_client, method)
@@ -614,7 +620,7 @@ def test_orca_leader_create_waited_for_but_not_completed_raises(
         leader_call.side_effect = leader_result
     else:
         leader_call.return_value = leader_result
-    local_write = unittest.mock.Mock()
+    local_write = unittest.mock.Mock(side_effect=store_error)
     monkeypatch.setattr(
         services.api.crud.Projects, "store_project_mlrun_fields", local_write
     )
@@ -627,16 +633,28 @@ def test_orca_leader_create_waited_for_but_not_completed_raises(
     with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
         getattr(projects_follower, method)(*args, wait_for_completion=True)
 
+    # the fields are stored on MLRun's creating row, and the caller still gets the error
+    local_write.assert_called_once_with("project-name", project, allow_creating=True)
     message = str(exc.value)
-    assert "MLRun-specific fields (model_monitoring, params) were NOT saved" in message
-    assert "Orca's reconciliation may still create it" in message
-    assert (
-        "mlrun.get_run_db().get_project('project-name').status.state == 'online', then "
-        "run project.save()" in message
-    )
+    if store_error is None:
+        assert (
+            "MLRun-specific fields (model_monitoring, params) were saved, but the project "
+            "isn't online yet" in message
+        )
+        assert (
+            "mlrun.get_run_db().get_project('project-name').status.state == 'online' "
+            "before using the project" in message
+        )
+    else:
+        assert (
+            "MLRun-specific fields (model_monitoring, params) were NOT saved" in message
+        )
+        assert (
+            "mlrun.get_run_db().get_project('project-name').status.state == 'online', "
+            "then run project.save()" in message
+        )
     if isinstance(leader_result, Exception):
         assert exc.value.__cause__ is leader_result
-    local_write.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["create_project", "store_project"])

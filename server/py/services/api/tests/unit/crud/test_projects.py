@@ -1055,6 +1055,48 @@ class TestStoreProjectMLRunFields(framework.tests.unit.common_fixtures.TestServi
         stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
         assert stored.spec.params == {"keep": "1", "drop": "2"}
 
+    def test_allow_creating_stores_while_project_is_creating(
+        self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
+    ):
+        self._create_stored_project(
+            db, state=mlrun.common.schemas.ProjectState.creating
+        )
+
+        projects_crud.Projects().store_project_mlrun_fields(
+            "proj",
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+                spec=mlrun.common.schemas.ProjectSpec(params={"new": "1"}),
+            ),
+            allow_creating=True,
+        )
+
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.spec.params == {"new": "1"}
+        assert stored.spec.description == "stored"
+        assert stored.status.state == mlrun.common.schemas.ProjectState.creating
+        assert stored.status.op_id == self._stored_op_id
+
+    def test_allow_creating_still_rejects_deleting_project(
+        self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
+    ):
+        self._create_stored_project(
+            db, state=mlrun.common.schemas.ProjectState.deleting
+        )
+
+        with pytest.raises(mlrun.errors.MLRunPreconditionFailedError):
+            projects_crud.Projects().store_project_mlrun_fields(
+                "proj",
+                mlrun.common.schemas.Project(
+                    metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+                    spec=mlrun.common.schemas.ProjectSpec(params={"new": "1"}),
+                ),
+                allow_creating=True,
+            )
+
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.spec.params == {"keep": "1", "drop": "2"}
+
     def test_missing_project_is_not_found(
         self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
     ):
@@ -1093,7 +1135,7 @@ class TestStoreProjectMLRunFields(framework.tests.unit.common_fixtures.TestServi
         assert stored.spec.default_function_node_selector == {"zone": "a"}
 
 
-class TestStoreProjectMLRunFieldsWhenOnline(
+class TestStoreNewProjectMLRunFields(
     framework.tests.unit.common_fixtures.TestServiceBase
 ):
     """The background task for creates that didn't wait for Orca."""
@@ -1119,50 +1161,84 @@ class TestStoreProjectMLRunFieldsWhenOnline(
             ),
         )
 
-    def test_stores_once_project_is_online(
-        self,
-        db: sqlalchemy.orm.Session,
-        reset_projects_singleton: None,
-        monkeypatch: pytest.MonkeyPatch,
+    @staticmethod
+    def _create_local_project(
+        db: sqlalchemy.orm.Session, state: mlrun.common.schemas.ProjectState
     ):
         framework.utils.singletons.db.get_db().create_project(
             db,
             mlrun.common.schemas.Project(
                 metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
-                status=mlrun.common.schemas.ProjectStatus(
-                    state=mlrun.common.schemas.ProjectState.creating
-                ),
+                status=mlrun.common.schemas.ProjectStatus(state=state),
             ),
         )
+
+    def test_stores_while_creating_once_mlrun_holds_project(
+        self,
+        db: sqlalchemy.orm.Session,
+        reset_projects_singleton: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
         store_mlrun_fields = projects_crud.Projects.store_project_mlrun_fields
         attempts = []
 
-        def come_online_after_first_attempt(self, name, project):
-            attempts.append(name)
+        def prepare_create_after_first_attempt(self, name, project, allow_creating):
+            attempts.append(allow_creating)
             if len(attempts) == 2:
-                framework.utils.singletons.db.get_db().patch_project(
-                    db,
-                    name,
-                    {"status": {"state": mlrun.common.schemas.ProjectState.online}},
+                TestStoreNewProjectMLRunFields._create_local_project(
+                    db, mlrun.common.schemas.ProjectState.creating
                 )
-            return store_mlrun_fields(self, name, project)
+            return store_mlrun_fields(
+                self, name, project, allow_creating=allow_creating
+            )
 
         monkeypatch.setattr(
             projects_crud.Projects,
             "store_project_mlrun_fields",
-            come_online_after_first_attempt,
+            prepare_create_after_first_attempt,
         )
+        info = unittest.mock.Mock()
+        monkeypatch.setattr(projects_crud.logger, "info", info)
 
-        projects_crud.Projects().store_project_mlrun_fields_when_online(
+        projects_crud.Projects().store_new_project_mlrun_fields(
             "proj", self._requested_project()
         )
 
-        assert len(attempts) == 2
+        assert attempts == [True, True]
         stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
         assert stored.spec.params == {"lr": "0.1"}
         assert stored.spec.source == "git://repo"
+        assert stored.status.state == mlrun.common.schemas.ProjectState.creating
+        info.assert_called_once_with(
+            "Stored the MLRun-specific fields of a created project", project="proj"
+        )
 
-    def test_gives_up_when_project_does_not_come_online(
+    def test_stops_at_once_when_project_is_deleting(
+        self,
+        db: sqlalchemy.orm.Session,
+        reset_projects_singleton: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._create_local_project(db, mlrun.common.schemas.ProjectState.deleting)
+        store_mlrun_fields = unittest.mock.Mock(
+            __name__="store_project_mlrun_fields",
+            side_effect=mlrun.errors.MLRunPreconditionFailedError("deleting"),
+        )
+        monkeypatch.setattr(
+            projects_crud.Projects, "store_project_mlrun_fields", store_mlrun_fields
+        )
+        warning = unittest.mock.Mock()
+        monkeypatch.setattr(projects_crud.logger, "warning", warning)
+
+        with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
+            projects_crud.Projects().store_new_project_mlrun_fields(
+                "proj", self._requested_project()
+            )
+
+        assert store_mlrun_fields.call_count == 1
+        assert "deleting" in warning.call_args.kwargs["exc"]
+
+    def test_gives_up_when_mlrun_does_not_hold_project(
         self,
         reset_projects_singleton: None,
         monkeypatch: pytest.MonkeyPatch,
@@ -1170,22 +1246,21 @@ class TestStoreProjectMLRunFieldsWhenOnline(
         monkeypatch.setattr(
             mlrun.mlconf.httpdb.projects,
             "iguazio_project_states_poll_timeout",
-            "0 seconds",
+            "0.1 seconds",
         )
 
         warning = unittest.mock.Mock()
         monkeypatch.setattr(projects_crud.logger, "warning", warning)
 
         with pytest.raises(mlrun.errors.MLRunRetryExhaustedError):
-            projects_crud.Projects().store_project_mlrun_fields_when_online(
+            projects_crud.Projects().store_new_project_mlrun_fields(
                 "proj", self._requested_project()
             )
 
         # the retry helper logs its own timeout warning first
         assert warning.call_args.args == (
-            "Created project didn't come online in time, so its MLRun-specific fields "
-            "were NOT saved. Orca's reconciliation may still bring the project online. "
-            "Once it is online, run project.save() to save these fields",
+            "Failed to store the MLRun-specific fields of a created project, they were NOT "
+            "saved. If the project comes online, run project.save() to save them",
         )
         assert warning.call_args.kwargs["project"] == "proj"
         assert warning.call_args.kwargs["not_saved_fields"] == [
@@ -1193,6 +1268,7 @@ class TestStoreProjectMLRunFieldsWhenOnline(
             "params",
             "source",
         ]
+        assert "not found" in warning.call_args.kwargs["exc"]
 
 
 def test_prepare_delete_project_absent_project_is_noop(

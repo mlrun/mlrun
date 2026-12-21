@@ -218,7 +218,8 @@ class MLRunRuntimeError(MLRunHTTPStatusError, RuntimeError):
 
 class MLRunProjectPartialSaveError(MLRunRuntimeError):
     """A project save updated the project in Orca, or Orca accepted its creation, but storing the
-    MLRun-only fields failed. With ``created=True`` the create may not have completed yet.
+    MLRun-only fields failed. With ``created=True`` Orca accepted the create; ``saved_fields`` is
+    set only when the create didn't complete in time but the MLRun-only fields were stored anyway.
 
     ``op_id``/``state`` are the project's status after the Orca operation, if known, so the caller
     can retry with a valid CAS token.
@@ -237,7 +238,15 @@ class MLRunProjectPartialSaveError(MLRunRuntimeError):
         self.op_id = op_id
         self.state = state
         mlrun_fields = f" ({', '.join(not_saved_fields)})" if not_saved_fields else ""
-        if created:
+        if created and saved_fields:
+            message = (
+                f"Project '{project_name}' was accepted by Orca and its MLRun-specific fields "
+                f"({', '.join(saved_fields)}) were saved, but the project isn't online yet: "
+                f"{err_to_str(cause)}. Orca's reconciliation may still complete the create. Wait "
+                f"until mlrun.get_run_db().get_project('{project_name}').status.state == "
+                "'online' before using the project."
+            )
+        elif created:
             message = (
                 f"Project '{project_name}' was accepted by Orca, but its MLRun-specific "
                 f"fields{mlrun_fields} were NOT saved: {err_to_str(cause)}. If the project "

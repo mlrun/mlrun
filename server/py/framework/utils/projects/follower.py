@@ -479,22 +479,43 @@ class Member(
         create: typing.Callable[[], bool],
     ) -> bool:
         # With Orca, a create the caller waited for but that didn't complete (timed out, or the
-        # action failed and Orca keeps the project creating) never stores the MLRun-only fields,
-        # so the caller gets an error saying so rather than an empty "still running" answer
+        # action failed and Orca keeps the project creating) raises an error rather than an empty
+        # "still running" answer, saying whether the MLRun-only fields were stored anyway
         if self._leader_name != "orca":
             return create()
         try:
             is_running_in_background = create()
         except mlrun.errors.MLRunRetryExhaustedError as exc:
-            raise self._created_project_partial_save_error(project, exc) from exc
+            raise self._incomplete_create_error(project, exc) from exc
         if is_running_in_background and wait_for_completion:
-            raise self._created_project_partial_save_error(
-                project,
-                mlrun.errors.MLRunRuntimeError(
-                    "Orca's create action failed and the project is still creating"
-                ),
+            cause = mlrun.errors.MLRunRuntimeError(
+                "Orca's create action failed and the project is still creating"
             )
+            raise self._incomplete_create_error(project, cause) from cause
         return is_running_in_background
+
+    def _incomplete_create_error(
+        self,
+        project: mlrun.common.schemas.Project,
+        cause: Exception,
+    ) -> mlrun.errors.MLRunProjectPartialSaveError:
+        # Orca keeps an incomplete create creating and resumes it under the same op_id, so the
+        # MLRun-only fields stored on MLRun's row survive until it commits. The caller still
+        # gets the error, since the project isn't online yet.
+        try:
+            services.api.crud.Projects().store_project_mlrun_fields(
+                project.metadata.name, project, allow_creating=True
+            )
+        except Exception as store_exc:
+            logger.warning(
+                "Failed to store the MLRun-specific fields of an incomplete create",
+                project=project.metadata.name,
+                exc=mlrun.errors.err_to_str(store_exc),
+            )
+            return self._created_project_partial_save_error(project, cause)
+        return self._created_project_partial_save_error(
+            project, cause, mlrun_fields_saved=True
+        )
 
     def _store_created_project_mlrun_fields(
         self,
@@ -511,13 +532,17 @@ class Member(
 
     @staticmethod
     def _created_project_partial_save_error(
-        project: mlrun.common.schemas.Project, cause: Exception
+        project: mlrun.common.schemas.Project,
+        cause: Exception,
+        mlrun_fields_saved: bool = False,
     ) -> mlrun.errors.MLRunProjectPartialSaveError:
+        mlrun_fields = mlrun.utils.orca_projects.changed_mlrun_fields(
+            project.dict()["spec"], None
+        )
         return mlrun.errors.MLRunProjectPartialSaveError(
             project_name=project.metadata.name,
-            not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
-                project.dict()["spec"], None
-            ),
+            not_saved_fields=[] if mlrun_fields_saved else mlrun_fields,
+            saved_fields=mlrun_fields if mlrun_fields_saved else None,
             cause=cause,
             created=True,
         )

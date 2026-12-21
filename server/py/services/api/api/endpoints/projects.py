@@ -72,7 +72,7 @@ async def create_project(
         wait_for_completion=wait_for_completion,
     )
     if is_running_in_background:
-        _store_mlrun_fields_when_online(background_tasks, db_session, project)
+        _store_new_project_mlrun_fields(background_tasks, db_session, project)
         return fastapi.Response(status_code=http.HTTPStatus.ACCEPTED.value)
 
     await framework.utils.auth.verifier.AuthVerifier().ensure_project_permissions(
@@ -117,7 +117,7 @@ async def store_project(
         wait_for_completion=wait_for_completion,
     )
     if is_running_in_background:
-        _store_mlrun_fields_when_online(background_tasks, db_session, project)
+        _store_new_project_mlrun_fields(background_tasks, db_session, project)
         return fastapi.Response(status_code=http.HTTPStatus.ACCEPTED.value)
 
     await framework.utils.auth.verifier.AuthVerifier().ensure_project_permissions(
@@ -588,20 +588,20 @@ async def load_project(
     return {"data": run.to_dict()}
 
 
-def _store_mlrun_fields_when_online(
+def _store_new_project_mlrun_fields(
     background_tasks: fastapi.BackgroundTasks,
     db_session: sqlalchemy.orm.Session,
     project: mlrun.common.schemas.Project,
 ):
     # Orca's create carries only the common fields. When the request didn't wait for it, the
-    # MLRun-only fields are stored locally once the project is online.
+    # MLRun-only fields are stored locally as soon as MLRun holds the project.
     if mlrun.mlconf.httpdb.projects.leader != "orca":
         return
     framework.utils.background_tasks.ProjectBackgroundTasksHandler().create_background_task(
         db_session,
         project.metadata.name,
         background_tasks,
-        services.api.crud.Projects().store_project_mlrun_fields_when_online,
+        services.api.crud.Projects().store_new_project_mlrun_fields,
         None,
         None,
         None,

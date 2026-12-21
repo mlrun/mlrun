@@ -1364,13 +1364,13 @@ def test_create_in_background_stores_mlrun_fields_when_online(
         "_ensure_project_create_or_update_permissions",
         AsyncMock(),
     )
-    store_when_online = unittest.mock.Mock(
-        __name__="store_project_mlrun_fields_when_online"
+    store_new_project_fields = unittest.mock.Mock(
+        __name__="store_new_project_mlrun_fields"
     )
     monkeypatch.setattr(
         services.api.crud.Projects,
-        "store_project_mlrun_fields_when_online",
-        store_when_online,
+        "store_new_project_mlrun_fields",
+        store_new_project_fields,
     )
 
     response = client.request(
@@ -1385,10 +1385,10 @@ def test_create_in_background_stores_mlrun_fields_when_online(
 
     assert response.status_code == HTTPStatus.ACCEPTED.value
     if leader != "orca":
-        store_when_online.assert_not_called()
+        store_new_project_fields.assert_not_called()
         return
-    store_when_online.assert_called_once()
-    name, project = store_when_online.call_args.args
+    store_new_project_fields.assert_called_once()
+    name, project = store_new_project_fields.call_args.args
     assert name == "project-name"
     assert project.spec.params == {"lr": "0.1"}
     assert project.spec.source == "git://repo"
@@ -1403,6 +1403,7 @@ def test_create_in_background_stores_mlrun_fields_when_online(
     ],
     ids=["create", "store", "load"],
 )
+@pytest.mark.parametrize("fields_saved", [False, True], ids=["not-saved", "saved"])
 def test_orca_create_not_completed_while_waiting_returns_clear_error(
     db: Session,
     client: TestClient,
@@ -1411,6 +1412,7 @@ def test_orca_create_not_completed_while_waiting_returns_clear_error(
     path: str,
     params: dict,
     leader_method: str,
+    fields_saved: bool,
 ):
     # The create action failed and Orca keeps the project creating - the caller waited, so it
     # gets an error saying the MLRun fields weren't saved, not an empty 202 (or, for /load, an
@@ -1427,6 +1429,15 @@ def test_orca_create_not_completed_while_waiting_returns_clear_error(
         "_ensure_project_create_or_update_permissions",
         AsyncMock(),
     )
+    if fields_saved:
+        # MLRun's own prepare-create already holds the project, creating
+        monkeypatch.setattr(
+            services.api.crud.Projects,
+            "store_project_mlrun_fields",
+            unittest.mock.Mock(),
+        )
+    create_runner = unittest.mock.Mock()
+    monkeypatch.setattr(services.api.crud.LoadRunner, "create_runner", create_runner)
 
     response = client.request(
         method,
@@ -1441,8 +1452,13 @@ def test_orca_create_not_completed_while_waiting_returns_clear_error(
     detail = response.json()["detail"]
     assert "MLRunProjectPartialSaveError" in detail
     assert "Project 'project-name' was accepted by Orca" in detail
-    assert "were NOT saved" in detail
-    assert "Orca's reconciliation may still create it" in detail
+    if fields_saved:
+        assert "were saved, but the project isn't online yet" in detail
+    else:
+        assert "were NOT saved" in detail
+        assert "Orca's reconciliation may still create it" in detail
+    # /load doesn't go on to load the project
+    create_runner.assert_not_called()
 
 
 def test_project_with_invalid_node_selector(

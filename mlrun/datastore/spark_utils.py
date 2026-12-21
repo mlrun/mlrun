@@ -18,11 +18,23 @@ from typing import Union
 import mlrun
 from mlrun.features import Entity
 
+# Internal Spark option that carries a GCS service account (the resolved credentials dict)
+# from the GCS datastore to the Spark session setup. It never reaches Spark.
+GCS_SERVICE_ACCOUNT_OPTION = "mlrun.internal.gcs.service_account"
+
 _S3A_ENDPOINT_KEY_PATTERN = re.compile(r"fs\.s3a\.(bucket\.[^.]+\.)?endpoint")
 _ROOT_URL_PATTERN = re.compile(r"https?://[^/?#]+")
 
 
 def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str]:
+    if GCS_SERVICE_ACCOUNT_OPTION in spark_options:
+        # the Google libraries are an optional extra, import them only for GCS options
+        # (aliased, so the import doesn't make 'mlrun' a local name in this function)
+        import mlrun.datastore.google_cloud_storage as google_cloud_storage
+
+        spark_options = google_cloud_storage.apply_spark_session_credentials(
+            session=session, spark_options=spark_options
+        )
     hadoop_conf = session.sparkContext._jsc.hadoopConfiguration()
     non_hadoop_spark_options = {}
 

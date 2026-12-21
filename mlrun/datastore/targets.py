@@ -85,8 +85,7 @@ def generate_target_run_id():
 
 
 def write_spark_dataframe_with_options(spark_options, df, mode, write_format=None):
-    # TODO: Replace with just df.sparkSession when Spark 3.2 support is dropped
-    spark_session = getattr(df, "sparkSession", None) or df.sql_ctx.sparkSession
+    spark_session = get_spark_dataframe_session(df)
     non_hadoop_spark_options = spark_session_update_hadoop_options(
         spark_session, spark_options
     )
@@ -94,6 +93,17 @@ def write_spark_dataframe_with_options(spark_options, df, mode, write_format=Non
         df.write.format(write_format).mode(mode).save(**non_hadoop_spark_options)
     else:
         df.write.mode(mode).save(**non_hadoop_spark_options)
+
+
+def get_spark_dataframe_session(df):
+    """
+    Get the Spark session of a Spark dataframe, the session its writes use.
+
+    :param df: A Spark dataframe.
+    :return: The dataframe's Spark session.
+    """
+    # TODO: Replace with just df.sparkSession when Spark 3.2 support is dropped
+    return getattr(df, "sparkSession", None) or df.sql_ctx.sparkSession
 
 
 def default_target_names():

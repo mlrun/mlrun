@@ -30,6 +30,7 @@ from ..datastore.store_resources import parse_store_uri
 from ..datastore.targets import (
     BaseStoreTarget,
     get_default_prefix_for_source,
+    get_spark_dataframe_session,
     get_target_driver,
     kind_to_driver,
     validate_target_list,
@@ -326,17 +327,20 @@ def _ingest(
         else:
             overwrite = True
 
+    purge_target_names = None
     if overwrite:
         validate_target_list(targets=targets_to_ingest)
         purge_target_names = [
             t if isinstance(t, str) else t.name for t in targets_to_ingest
         ]
-        featureset.purge_targets(target_names=purge_target_names, silent=True)
+        # a spark ingestion purges the targets itself, after validating its spark options
+        if featureset.spec.engine != "spark":
+            featureset.purge_targets(target_names=purge_target_names, silent=True)
 
-        featureset.update_targets_for_ingest(
-            targets=targets_to_ingest,
-            overwrite=overwrite,
-        )
+            featureset.update_targets_for_ingest(
+                targets=targets_to_ingest,
+                overwrite=overwrite,
+            )
     else:
         featureset.update_targets_for_ingest(
             targets=targets_to_ingest,
@@ -378,6 +382,7 @@ def _ingest(
             namespace=namespace,
             overwrite=overwrite,
             return_df=return_df,
+            purge_target_names=purge_target_names,
         )
 
     if isinstance(source, str):
@@ -594,6 +599,7 @@ def _ingest_with_spark(
     namespace=None,
     overwrite=None,
     return_df=None,
+    purge_target_names: list[str] | None = None,
 ):
     created_spark_context = False
     try:
@@ -634,32 +640,47 @@ def _ingest_with_spark(
                 df.status_code, df.body.split(": ")[1]
             )
 
+        key_columns = list(featureset.spec.entities.keys())
+        targets = targets or featureset.spec.targets
+        write_plan = None
+        if purge_target_names is not None:
+            # validate the options of all targets before purging the existing target data
+            write_plan = _prepare_spark_write_plan(
+                df=df,
+                featureset=featureset,
+                targets=targets,
+                key_columns=key_columns,
+                timestamp_key=timestamp_key,
+                overwrite=overwrite,
+            )
+            mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
+                session=get_spark_dataframe_session(df),
+                spark_options_list=[
+                    spark_options
+                    for _, spark_options in write_plan
+                    if spark_options is not None
+                ],
+            )
+            featureset.purge_targets(target_names=purge_target_names, silent=True)
+
         df.persist()
 
         _infer_from_static_df(df, featureset, options=infer_options)
 
-        key_columns = list(featureset.spec.entities.keys())
-        targets = targets or featureset.spec.targets
-
-        targets_to_ingest = copy.deepcopy(targets)
-        featureset.update_targets_for_ingest(targets_to_ingest, overwrite=overwrite)
-
-        for target in targets_to_ingest or []:
-            if type(target) is DataTargetBase:
-                target = get_target_driver(target, featureset)
-            target.set_resource(featureset)
-            if featureset.spec.passthrough and target.is_offline:
-                check_special_columns_exists(
-                    spark_df=df,
-                    entities=featureset.spec.entities,
-                    timestamp_key=timestamp_key,
-                    label_column=featureset.spec.label_column,
-                )
-                continue
-            spark_options = target.get_spark_options(
-                key_columns, timestamp_key, overwrite
+        if write_plan is None:
+            write_plan = _prepare_spark_write_plan(
+                df=df,
+                featureset=featureset,
+                targets=targets,
+                key_columns=key_columns,
+                timestamp_key=timestamp_key,
+                overwrite=overwrite,
             )
 
+        for target, spark_options in write_plan:
+            if spark_options is None:
+                # passthrough offline target, ingest doesn't write it
+                continue
             df_to_write = df
             df_to_write = target.prepare_spark_df(
                 df_to_write, key_columns, timestamp_key, spark_options
@@ -711,6 +732,36 @@ def _ingest_with_spark(
             df = None
     if return_df:
         return df
+
+
+def _prepare_spark_write_plan(
+    df, featureset, targets, key_columns, timestamp_key, overwrite
+) -> list[tuple[BaseStoreTarget, dict | None]]:
+    """Assign the target run IDs and resolve the target drivers and their Spark options.
+
+    :return: (driver, spark options) per target, with None options for a passthrough offline target,
+             which is only checked for the special columns and isn't written.
+    """
+    targets_to_ingest = copy.deepcopy(targets)
+    featureset.update_targets_for_ingest(targets_to_ingest, overwrite=overwrite)
+
+    write_plan = []
+    for target in targets_to_ingest or []:
+        if type(target) is DataTargetBase:
+            target = get_target_driver(target, featureset)
+        target.set_resource(featureset)
+        if featureset.spec.passthrough and target.is_offline:
+            mlrun.datastore.spark_utils.check_special_columns_exists(
+                spark_df=df,
+                entities=featureset.spec.entities,
+                timestamp_key=timestamp_key,
+                label_column=featureset.spec.label_column,
+            )
+            write_plan.append((target, None))
+            continue
+        spark_options = target.get_spark_options(key_columns, timestamp_key, overwrite)
+        write_plan.append((target, spark_options))
+    return write_plan
 
 
 def _post_ingestion(context, featureset, spark=None):

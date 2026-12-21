@@ -24,6 +24,8 @@ GCS_SERVICE_ACCOUNT_OPTION = "mlrun.internal.gcs.service_account"
 
 _S3A_ENDPOINT_KEY_PATTERN = re.compile(r"fs\.s3a\.(bucket\.[^.]+\.)?endpoint")
 _ROOT_URL_PATTERN = re.compile(r"https?://[^/?#]+")
+_HADOOP_SPARK_OPTION_PREFIX = "spark.hadoop."
+_S3A_SPARK_OPTION_PREFIX = f"{_HADOOP_SPARK_OPTION_PREFIX}fs.s3a."
 
 
 def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str]:
@@ -36,28 +38,38 @@ def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str
             session=session, spark_options=spark_options
         )
     hadoop_conf = session.sparkContext._jsc.hadoopConfiguration()
-    non_hadoop_spark_options = {}
-
-    for key, value in spark_options.items():
-        if key.startswith("spark.hadoop."):
-            key = key[len("spark.hadoop.") :]
-            original_value = hadoop_conf.get(key, None)
-            if original_value and original_value != value:
-                if _is_equivalent_s3a_endpoint(
-                    key=key, value_a=original_value, value_b=value
-                ):
-                    # keep the preset endpoint, it differs only by a root trailing slash
-                    continue
-                raise mlrun.errors.MLRunInvalidArgumentError(
-                    f"The 'spark.hadoop.{key}' value is in conflict due to a discrepancy "
-                    "with a previously established setting.\n"
-                    f"This issue arises if 'spark.hadoop.{key}' has been preset in the Spark session, "
-                    "or when using datastore profiles with differing security settings for this particular key."
-                )
-            hadoop_conf.set(key, value)
-        else:
-            non_hadoop_spark_options[key] = value
+    # validate all the options before setting any of them
+    hadoop_assignments, non_hadoop_spark_options = _plan_hadoop_options(
+        hadoop_conf=hadoop_conf, spark_options=spark_options, pending_values={}
+    )
+    for key, value in hadoop_assignments:
+        hadoop_conf.set(key, value)
     return non_hadoop_spark_options
+
+
+def validate_s3a_hadoop_options(session, spark_options_list: list[dict]) -> None:
+    """
+    Check that S3A Hadoop options don't conflict with the session's Hadoop configuration, or
+    with each other, without changing the session. The option dicts are checked in order, as if
+    each were applied after the previous ones. Only "spark.hadoop.fs.s3a." options are checked.
+
+    :param session:            The Spark session whose Hadoop configuration the options would update.
+    :param spark_options_list: Spark option dicts, in the order they would be applied.
+    :raise MLRunInvalidArgumentError: If an option conflicts with a preset or earlier value.
+    """
+    hadoop_conf = session.sparkContext._jsc.hadoopConfiguration()
+    pending_values = {}
+    for spark_options in spark_options_list:
+        s3a_spark_options = {
+            key: value
+            for key, value in spark_options.items()
+            if key.startswith(_S3A_SPARK_OPTION_PREFIX)
+        }
+        _plan_hadoop_options(
+            hadoop_conf=hadoop_conf,
+            spark_options=s3a_spark_options,
+            pending_values=pending_values,
+        )
 
 
 def check_special_columns_exists(
@@ -85,6 +97,46 @@ def check_special_columns_exists(
             f"label_column is missing from dataframe during ingestion. label_column: {label_column}. "
             f"{cases_message}"
         )
+
+
+def _plan_hadoop_options(
+    hadoop_conf, spark_options: dict, pending_values: dict[str, str]
+) -> tuple[list[tuple[str, str]], dict]:
+    """Check the Hadoop options of a Spark option dict against the Hadoop configuration, without
+    changing it, and split the dict into Hadoop assignments and non-Hadoop options.
+
+    :param hadoop_conf:    The session's Hadoop configuration, only read.
+    :param spark_options:  Spark options, where Hadoop options have the "spark.hadoop." prefix.
+    :param pending_values: Hadoop values assigned by earlier options and not yet set. Read before the
+                           Hadoop configuration, and updated with this dict's assignments.
+    :return: The Hadoop (key, value) assignments in order, and the non-Hadoop options.
+    """
+    hadoop_assignments = []
+    non_hadoop_spark_options = {}
+    for key, value in spark_options.items():
+        if not key.startswith(_HADOOP_SPARK_OPTION_PREFIX):
+            non_hadoop_spark_options[key] = value
+            continue
+        key = key[len(_HADOOP_SPARK_OPTION_PREFIX) :]
+        if key in pending_values:
+            original_value = pending_values[key]
+        else:
+            original_value = hadoop_conf.get(key, None)
+        if original_value and original_value != value:
+            if _is_equivalent_s3a_endpoint(
+                key=key, value_a=original_value, value_b=value
+            ):
+                # keep the preset endpoint, it differs only by a root trailing slash
+                continue
+            raise mlrun.errors.MLRunInvalidArgumentError(
+                f"The 'spark.hadoop.{key}' value is in conflict due to a discrepancy "
+                "with a previously established setting.\n"
+                f"This issue arises if 'spark.hadoop.{key}' has been preset in the Spark session, "
+                "or when using datastore profiles with differing security settings for this particular key."
+            )
+        pending_values[key] = value
+        hadoop_assignments.append((key, value))
+    return hadoop_assignments, non_hadoop_spark_options
 
 
 def _is_equivalent_s3a_endpoint(key: str, value_a: str, value_b: str) -> bool:

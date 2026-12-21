@@ -20,6 +20,7 @@ import pytest
 
 import mlrun.datastore
 import mlrun.datastore.datastore_profile
+import mlrun.datastore.google_cloud_storage
 import mlrun.datastore.spark_utils
 import mlrun.errors
 from mlrun.datastore.s3 import S3Store, _BytesLikeStream
@@ -624,6 +625,154 @@ class TestSparkSessionUpdateHadoopOptionsConflicts:
             self.bucket_endpoint_key,
             self.global_endpoint_key,
         ]
+
+    def test_conflict_after_credentials_sets_nothing(self) -> None:
+        bucket_prefix = "fs.s3a.bucket.ml-13206-bucket"
+        hadoop_conf = _FakeHadoopConfiguration(
+            conf={self.bucket_endpoint_key: "https://host.example"}
+        )
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=f"spark.hadoop.{self.bucket_endpoint_key}",
+        ):
+            mlrun.datastore.spark_utils.spark_session_update_hadoop_options(
+                session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+                spark_options={
+                    f"spark.hadoop.{bucket_prefix}.access.key": "placeholder-key-id",
+                    f"spark.hadoop.{bucket_prefix}.secret.key": "placeholder-secret",
+                    f"spark.hadoop.{self.bucket_endpoint_key}": "https://other.example",
+                },
+            )
+        assert hadoop_conf.set_keys == []
+        assert hadoop_conf.conf == {self.bucket_endpoint_key: "https://host.example"}
+
+    def test_update_returns_non_hadoop_options_unchanged(self) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(conf={})
+        non_hadoop_options = {
+            "path": "s3a://ml-13206-bucket/some/dir",
+            "format": "parquet",
+            "partitionBy": ["year", "month"],
+        }
+
+        result = mlrun.datastore.spark_utils.spark_session_update_hadoop_options(
+            session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+            spark_options={
+                **non_hadoop_options,
+                f"spark.hadoop.{self.bucket_endpoint_key}": "https://host.example",
+            },
+        )
+
+        assert result == non_hadoop_options
+        assert hadoop_conf.conf == {self.bucket_endpoint_key: "https://host.example"}
+
+
+class TestValidateS3AHadoopOptions:
+    """Tests for validate_s3a_hadoop_options: it checks several Spark option dicts in
+    order against the session and each other, without changing the session.
+    """
+
+    bucket_endpoint_key = "fs.s3a.bucket.ml-13206-bucket.endpoint"
+    access_key_key = "fs.s3a.bucket.ml-13206-bucket.access.key"
+
+    def test_conflict_with_pending_value_of_earlier_options(self) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(conf={})
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=f"spark.hadoop.{self.bucket_endpoint_key}",
+        ):
+            mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
+                session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+                spark_options_list=[
+                    {
+                        f"spark.hadoop.{self.access_key_key}": "placeholder-key-id",
+                        f"spark.hadoop.{self.bucket_endpoint_key}": "https://host.example",
+                    },
+                    {
+                        f"spark.hadoop.{self.bucket_endpoint_key}": "https://other.example"
+                    },
+                ],
+            )
+        assert hadoop_conf.set_keys == []
+        assert hadoop_conf.conf == {}
+
+    def test_conflict_with_preset_value(self) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(
+            conf={self.access_key_key: "preset-key-id"}
+        )
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=f"spark.hadoop.{self.access_key_key}",
+        ):
+            mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
+                session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+                spark_options_list=[
+                    {f"spark.hadoop.{self.access_key_key}": "placeholder-key-id"}
+                ],
+            )
+        assert hadoop_conf.set_keys == []
+
+    @pytest.mark.parametrize(
+        "preset_conf, endpoint_values",
+        [
+            ({}, ["https://host.example", "https://host.example"]),
+            (
+                {bucket_endpoint_key: "https://host.example"},
+                ["https://host.example/", "https://host.example/"],
+            ),
+            ({}, ["https://host.example", "https://host.example/"]),
+        ],
+        ids=["repeated_value", "preset_root_slash", "pending_root_slash"],
+    )
+    def test_compatible_options_pass_without_set(
+        self, preset_conf: dict[str, str], endpoint_values: list[str]
+    ) -> None:
+        hadoop_conf = _FakeHadoopConfiguration(conf=preset_conf)
+
+        mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
+            session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+            spark_options_list=[
+                {
+                    f"spark.hadoop.{self.bucket_endpoint_key}": endpoint_value,
+                    f"spark.hadoop.{self.access_key_key}": "placeholder-key-id",
+                }
+                for endpoint_value in endpoint_values
+            ],
+        )
+
+        assert hadoop_conf.set_keys == []
+        assert hadoop_conf.conf == preset_conf
+
+    def test_ignores_gcs_marker_and_non_s3a_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gcs_key = "fs.gs.auth.service.account.private.key"
+        hadoop_conf = _FakeHadoopConfiguration(conf={gcs_key: "preset-value"})
+        apply_credentials = Mock()
+        monkeypatch.setattr(
+            mlrun.datastore.google_cloud_storage,
+            "apply_spark_session_credentials",
+            apply_credentials,
+        )
+
+        mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
+            session=_FakeSparkSession(hadoop_conf=hadoop_conf),
+            spark_options_list=[
+                {
+                    mlrun.datastore.spark_utils.GCS_SERVICE_ACCOUNT_OPTION: {
+                        "type": "service_account"
+                    },
+                    f"spark.hadoop.{gcs_key}": "other-value",
+                    "path": "gs://ml-13206-bucket/some/dir",
+                }
+            ],
+        )
+
+        apply_credentials.assert_not_called()
+        assert hadoop_conf.set_keys == []
+        assert hadoop_conf.conf == {gcs_key: "preset-value"}
 
 
 class _FakeHadoopConfiguration:

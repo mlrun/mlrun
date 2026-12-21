@@ -808,8 +808,8 @@ class TestHTTPRunDBOrcaProjectUpdate:
 
     @pytest.fixture
     def db(self) -> mlrun.db.httpdb.HTTPRunDB:
-        mlrun.mlconf.httpdb.authentication.mode = "iguazio-v4"
-        mlrun.mlconf.iguazio_api_url = ORCA_API_URL
+        mlrun.mlconf.httpdb.authentication.mode = "orca"
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
         mlrun.mlconf.httpdb.projects.leader = "orca"
         db = mlrun.db.httpdb.HTTPRunDB("https://fake-mlrun-url")
         db._projects_client = unittest.mock.Mock()

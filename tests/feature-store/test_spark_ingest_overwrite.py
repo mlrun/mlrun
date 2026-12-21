@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import fnmatch
 import re
 import sys
 import types
@@ -28,6 +29,7 @@ import mlrun.errors
 import mlrun.feature_store as fstore
 import mlrun.feature_store.api
 import mlrun.model
+import tests.datastore.spark_hadoop_fakes as spark_hadoop_fakes
 
 _PROFILE_NAME = "ml_13206_target_prof"
 _SECOND_PROFILE_NAME = "ml_13206_second_target_prof"
@@ -39,6 +41,8 @@ _SECRET_KEY = "placeholder-secret"
 _PRIOR_RUN_ID = "1700000000000_1"
 _TARGET_NAME = "parquet"
 _SECOND_TARGET_NAME = "parquet_second"
+_TREE_TARGET_NAME = "parquet_tree"
+_TARGET_DIRECTORIES = {_TARGET_NAME: "out", _TREE_TARGET_NAME: "tree/out"}
 _INFERRED_STATS = {"price": {"mean": 4242.0}}
 
 
@@ -59,38 +63,70 @@ class _Recorder:
         return [path for kind, path in self.events if kind == "write"]
 
 
-class _FakeHadoopConfiguration:
-    def __init__(self, conf: dict[str, str]) -> None:
-        self.conf = dict(conf)
-        self.set_keys = []
-
-    def get(self, key: str, default=None):
-        return self.conf.get(key, default)
-
-    def set(self, key: str, value: str) -> None:
-        self.set_keys.append(key)
-        self.conf[key] = value
-
-
 class _FakeSparkSession:
-    # no "read" attribute: reading a source through this session fails the test
-    def __init__(self, preset: dict[str, str] | None = None) -> None:
-        self.hadoop_conf = _FakeHadoopConfiguration(conf=preset or {})
-        self.sparkContext = types.SimpleNamespace(
-            _jsc=types.SimpleNamespace(hadoopConfiguration=lambda: self.hadoop_conf)
+    def __init__(
+        self,
+        recorder: _Recorder,
+        preset: dict[str, str] | None = None,
+        source_columns: tuple[str, ...] = ("ticker", "price"),
+    ) -> None:
+        self.hadoop_conf = spark_hadoop_fakes.FakeHadoopConfiguration(conf=preset or {})
+        self.sparkContext = spark_hadoop_fakes.make_spark_context(
+            hadoop_conf=self.hadoop_conf
         )
+        self.recorder = recorder
+        self.source_columns = source_columns
+        # (path, matching objects) per source load
+        self.loads = []
         self.stopped = False
+
+    @property
+    def read(self) -> "_FakeSparkReader":
+        return _FakeSparkReader(session=self)
 
     def stop(self) -> None:
         self.stopped = True
 
 
-class _FakeSparkDataFrame:
-    columns = ["ticker", "price"]
+class _FakeSparkReader:
+    """Reads a source like Spark's file sources: it lists the objects matching the path
+    when the dataframe is created."""
 
-    def __init__(self, session: _FakeSparkSession, recorder: _Recorder) -> None:
+    def __init__(self, session: _FakeSparkSession) -> None:
+        self._session = session
+
+    def format(self, _read_format: str) -> "_FakeSparkReader":
+        return self
+
+    def load(self, **options) -> "_FakeSparkDataFrame":
+        path = options["path"]
+        recorder = self._session.recorder
+        recorder.events.append(("load", path))
+        matching_objects = sorted(
+            obj for obj in recorder.objects if fnmatch.fnmatch(f"s3a://{obj}", path)
+        )
+        self._session.loads.append((path, matching_objects))
+        return _FakeSparkDataFrame(
+            session=self._session,
+            recorder=recorder,
+            columns=list(self._session.source_columns),
+        )
+
+
+class _FakeSparkDataFrame:
+    def __init__(
+        self,
+        session: _FakeSparkSession,
+        recorder: _Recorder,
+        columns: list[str] | None = None,
+    ) -> None:
         self.sparkSession = session
+        self.columns = columns or ["ticker", "price"]
         self._recorder = recorder
+
+    @property
+    def dtypes(self) -> list[tuple[str, str]]:
+        return [(column, "string") for column in self.columns]
 
     def persist(self) -> "_FakeSparkDataFrame":
         return self
@@ -233,7 +269,9 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
     ) -> None:
         register_profile(_PROFILE_NAME, bucket, profile_endpoint_url)
         conflicting_key = f"fs.s3a.bucket.{bucket}.{preset_key_suffix}"
-        session = _FakeSparkSession(preset={conflicting_key: preset_value})
+        session = _FakeSparkSession(
+            recorder=recorder, preset={conflicting_key: preset_value}
+        )
         featureset, featureset_db = self._make_featureset(
             rundb_mock=rundb_mock,
             recorder=recorder,
@@ -263,7 +301,8 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
     ) -> None:
         register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
         session = _FakeSparkSession(
-            preset={f"fs.s3a.bucket.{self.bucket}.endpoint": _ENDPOINT_URL}
+            recorder=recorder,
+            preset={f"fs.s3a.bucket.{self.bucket}.endpoint": _ENDPOINT_URL},
         )
         featureset, featureset_db = self._make_featureset(
             rundb_mock=rundb_mock,
@@ -297,7 +336,7 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
     ) -> None:
         register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
         register_profile(_SECOND_PROFILE_NAME, self.bucket, _OTHER_ENDPOINT_URL)
-        session = _FakeSparkSession()
+        session = _FakeSparkSession(recorder=recorder)
         prior_targets = {
             _TARGET_NAME: (_PROFILE_NAME, self.bucket),
             _SECOND_TARGET_NAME: (_SECOND_PROFILE_NAME, self.bucket),
@@ -331,9 +370,10 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
         self, rundb_mock, recorder: _Recorder, register_profile
     ) -> None:
         register_profile(_PROFILE_NAME, self.bucket, _OTHER_ENDPOINT_URL)
-        supplied_session = _FakeSparkSession()
+        supplied_session = _FakeSparkSession(recorder=recorder)
         dataframe_session = _FakeSparkSession(
-            preset={f"fs.s3a.bucket.{self.bucket}.endpoint": _ENDPOINT_URL}
+            recorder=recorder,
+            preset={f"fs.s3a.bucket.{self.bucket}.endpoint": _ENDPOINT_URL},
         )
         featureset, featureset_db = self._make_featureset(
             rundb_mock=rundb_mock,
@@ -363,7 +403,7 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
         self, rundb_mock, recorder: _Recorder, register_profile
     ) -> None:
         register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
-        session = _FakeSparkSession()
+        session = _FakeSparkSession(recorder=recorder)
         featureset, featureset_db = self._make_featureset(
             rundb_mock=rundb_mock,
             recorder=recorder,
@@ -384,7 +424,7 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
         self, rundb_mock, recorder: _Recorder, register_profile
     ) -> None:
         register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
-        session = _FakeSparkSession()
+        session = _FakeSparkSession(recorder=recorder)
         featureset, _ = self._make_featureset(
             rundb_mock=rundb_mock,
             recorder=recorder,
@@ -410,7 +450,9 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
         register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
         register_profile(_SOURCE_PROFILE_NAME, source_bucket, _OTHER_ENDPOINT_URL)
         source_endpoint_key = f"fs.s3a.bucket.{source_bucket}.endpoint"
-        session = _FakeSparkSession(preset={source_endpoint_key: _ENDPOINT_URL})
+        session = _FakeSparkSession(
+            recorder=recorder, preset={source_endpoint_key: _ENDPOINT_URL}
+        )
         featureset, featureset_db = self._make_featureset(
             rundb_mock=rundb_mock,
             recorder=recorder,
@@ -435,16 +477,224 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
             recorder=recorder,
             prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
         )
+        # rejected before the source was read, without changing the session
+        assert session.loads == []
+        assert session.hadoop_conf.set_keys == []
+        assert session.hadoop_conf.conf == {source_endpoint_key: _ENDPOINT_URL}
         assert not session.stopped
+
+    def test_source_read_after_purge(
+        self, rundb_mock, recorder: _Recorder, register_profile
+    ) -> None:
+        # the source glob also covers the previous output of the target
+        register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
+        session = _FakeSparkSession(recorder=recorder)
+        featureset, _ = self._make_featureset(
+            rundb_mock=rundb_mock,
+            recorder=recorder,
+            prior_targets={_TREE_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+        )
+        raw_object = f"{self.bucket}/tree/raw/snapshot/raw.parquet"
+        old_object = f"{self.bucket}/tree/out/{_PRIOR_RUN_ID}/old.parquet"
+        recorder.objects.add(raw_object)
+        source_glob = f"s3a://{self.bucket}/tree/*/*/*.parquet"
+        assert all(
+            fnmatch.fnmatch(f"s3a://{obj}", source_glob)
+            for obj in [raw_object, old_object]
+        )
+        assert recorder.objects == {raw_object, old_object}
+
+        featureset.ingest(
+            mlrun.datastore.sources.ParquetSource(
+                path=f"ds://{_PROFILE_NAME}/tree/*/*/*.parquet"
+            ),
+            targets=[self._make_target(_TREE_TARGET_NAME, _PROFILE_NAME)],
+            spark_context=session,
+        )
+
+        new_run_id = featureset.status.targets[_TREE_TARGET_NAME].run_id
+        assert new_run_id not in (None, _PRIOR_RUN_ID)
+        assert recorder.events == [
+            ("rm", f"{self.bucket}/tree/out/{_PRIOR_RUN_ID}/"),
+            ("load", source_glob),
+            ("write", f"s3a://{self.bucket}/tree/out/{new_run_id}/"),
+        ]
+        assert session.loads == [(source_glob, [raw_object])]
+        assert recorder.objects == {raw_object}
+
+    def test_passthrough_checks_columns_without_writing(
+        self, rundb_mock, recorder: _Recorder, register_profile, monkeypatch
+    ) -> None:
+        register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
+        target_options_calls = _record_target_spark_options_calls(
+            monkeypatch=monkeypatch
+        )
+        source_path = f"ds://{_PROFILE_NAME}/in/data.parquet"
+
+        missing_entity_session = _FakeSparkSession(
+            recorder=recorder, source_columns=("price",)
+        )
+        featureset, _ = self._make_featureset(
+            rundb_mock=rundb_mock,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+            passthrough=True,
+        )
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError, match="missing entities"
+        ):
+            featureset.ingest(
+                mlrun.datastore.sources.ParquetSource(path=source_path),
+                targets=[self._make_target(_TARGET_NAME, _PROFILE_NAME)],
+                spark_context=missing_entity_session,
+            )
+
+        session = _FakeSparkSession(recorder=recorder)
+        featureset, _ = self._make_featureset(
+            rundb_mock=rundb_mock,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+            passthrough=True,
+        )
+        featureset.ingest(
+            mlrun.datastore.sources.ParquetSource(path=source_path),
+            targets=[self._make_target(_TARGET_NAME, _PROFILE_NAME)],
+            spark_context=session,
+        )
+
+        assert len(session.loads) == 1
+        assert recorder.written_paths == []
+        assert target_options_calls == []
+
+    def test_substituted_target_conflict_rejected_before_purge(
+        self, rundb_mock, recorder: _Recorder, register_profile
+    ) -> None:
+        second_bucket = "ml-13206-second-bucket"
+        register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
+        register_profile(_SECOND_PROFILE_NAME, second_bucket, _OTHER_ENDPOINT_URL)
+        first_endpoint_key = f"fs.s3a.bucket.{self.bucket}.endpoint"
+        second_endpoint_key = f"fs.s3a.bucket.{second_bucket}.endpoint"
+        # the second bucket's preset endpoint references the first bucket's, preset to ""
+        preset = {
+            first_endpoint_key: "",
+            second_endpoint_key: f"${{{first_endpoint_key}}}",
+        }
+        session = _FakeSparkSession(recorder=recorder, preset=preset)
+        prior_targets = {
+            _TARGET_NAME: (_PROFILE_NAME, self.bucket),
+            _SECOND_TARGET_NAME: (_SECOND_PROFILE_NAME, second_bucket),
+        }
+        featureset, featureset_db = self._make_featureset(
+            rundb_mock=rundb_mock, recorder=recorder, prior_targets=prior_targets
+        )
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=re.escape(f"spark.hadoop.{second_endpoint_key}"),
+        ):
+            featureset.ingest(
+                _FakeSparkDataFrame(session=session, recorder=recorder),
+                targets=[
+                    self._make_target(_TARGET_NAME, _PROFILE_NAME),
+                    self._make_target(_SECOND_TARGET_NAME, _SECOND_PROFILE_NAME),
+                ],
+                spark_context=session,
+            )
+
+        self._assert_untouched(
+            featureset=featureset,
+            featureset_db=featureset_db,
+            recorder=recorder,
+            prior_targets=prior_targets,
+        )
+        assert session.hadoop_conf.set_keys == []
+        assert session.hadoop_conf.conf == preset
+
+    def test_source_and_target_conflict_rejected_before_source_read(
+        self, rundb_mock, recorder: _Recorder, register_profile
+    ) -> None:
+        # the source and the target use the same bucket with different endpoints
+        register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
+        register_profile(_SOURCE_PROFILE_NAME, self.bucket, _OTHER_ENDPOINT_URL)
+        session = _FakeSparkSession(recorder=recorder)
+        featureset, featureset_db = self._make_featureset(
+            rundb_mock=rundb_mock,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+        )
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=re.escape(f"spark.hadoop.fs.s3a.bucket.{self.bucket}.endpoint"),
+        ):
+            featureset.ingest(
+                mlrun.datastore.sources.ParquetSource(
+                    path=f"ds://{_SOURCE_PROFILE_NAME}/in/data.parquet"
+                ),
+                targets=[self._make_target(_TARGET_NAME, _PROFILE_NAME)],
+                spark_context=session,
+            )
+
+        self._assert_untouched(
+            featureset=featureset,
+            featureset_db=featureset_db,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+        )
+        assert session.loads == []
+        assert session.hadoop_conf.set_keys == []
+
+    def test_bigquery_source_options_rejected_before_purge(
+        self, rundb_mock, recorder: _Recorder, register_profile
+    ) -> None:
+        # BigQuerySource has no get_spark_options, it passes its spark_options to the reader
+        register_profile(_PROFILE_NAME, self.bucket, _ENDPOINT_URL)
+        endpoint_key = f"fs.s3a.bucket.{self.bucket}.endpoint"
+        session = _FakeSparkSession(recorder=recorder)
+        featureset, featureset_db = self._make_featureset(
+            rundb_mock=rundb_mock,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+        )
+        source = mlrun.datastore.sources.BigQuerySource(
+            name="ml_13206_bq",
+            table="ml_13206_dataset.ml_13206_table",
+            spark_options={f"spark.hadoop.{endpoint_key}": _OTHER_ENDPOINT_URL},
+        )
+        with pytest.raises(NotImplementedError):
+            source.get_spark_options()
+
+        with pytest.raises(
+            mlrun.errors.MLRunInvalidArgumentError,
+            match=re.escape(f"spark.hadoop.{endpoint_key}"),
+        ):
+            featureset.ingest(
+                source,
+                targets=[self._make_target(_TARGET_NAME, _PROFILE_NAME)],
+                spark_context=session,
+            )
+
+        self._assert_untouched(
+            featureset=featureset,
+            featureset_db=featureset_db,
+            recorder=recorder,
+            prior_targets={_TARGET_NAME: (_PROFILE_NAME, self.bucket)},
+        )
+        assert session.loads == []
+        assert session.hadoop_conf.set_keys == []
 
     def _make_featureset(
         self,
         rundb_mock,
         recorder: _Recorder,
         prior_targets: dict[str, tuple[str, str]],
+        passthrough: bool = False,
     ) -> tuple[fstore.FeatureSet, _FakeFeatureSetDB]:
         featureset = fstore.FeatureSet(
-            "ml-13206-fset", entities=[fstore.Entity("ticker")], engine="spark"
+            "ml-13206-fset",
+            entities=[fstore.Entity("ticker")],
+            engine="spark",
+            passthrough=passthrough,
         )
         featureset._run_db = rundb_mock
         # the state a previous successful ingestion left in the DB and in storage
@@ -459,7 +709,7 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
             featureset.status.targets[target_name].run_id = _PRIOR_RUN_ID
             featureset.status.targets[target_name].status = "ready"
             recorder.objects.add(
-                f"{bucket}/{self._directory(target_name)}/{_PRIOR_RUN_ID}/part-0.parquet"
+                f"{bucket}/{self._directory(target_name)}/{_PRIOR_RUN_ID}/old.parquet"
             )
         featureset_db = _FakeFeatureSetDB(featureset=featureset)
         featureset.save = featureset_db.save
@@ -506,8 +756,24 @@ class TestSparkOverwriteRejectsConflictingS3AOptionsBeforePurge:
 
     @staticmethod
     def _directory(target_name: str) -> str:
-        return "out" if target_name == _TARGET_NAME else f"{target_name}-dir"
+        return _TARGET_DIRECTORIES.get(target_name, f"{target_name}-dir")
 
     @staticmethod
     def _snapshot_targets(snapshot: dict) -> dict[str, dict]:
         return {target["name"]: target for target in snapshot["status"]["targets"]}
+
+
+def _record_target_spark_options_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls = []
+    get_spark_options = mlrun.datastore.targets.ParquetTarget.get_spark_options
+
+    def record_get_spark_options(target, *args, **kwargs):
+        calls.append(target.name)
+        return get_spark_options(target, *args, **kwargs)
+
+    monkeypatch.setattr(
+        mlrun.datastore.targets.ParquetTarget,
+        "get_spark_options",
+        record_get_spark_options,
+    )
+    return calls

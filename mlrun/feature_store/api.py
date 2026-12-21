@@ -626,6 +626,38 @@ def _ingest_with_spark(
             created_spark_context = True
 
         timestamp_key = featureset.spec.timestamp_key
+        key_columns = list(featureset.spec.entities.keys())
+        targets = targets or featureset.spec.targets
+        write_plan = None
+        if purge_target_names is not None:
+            # validate the source and target options before purging the existing target data,
+            # and purge before the source is read, so the read doesn't list the purged files
+            write_plan = _prepare_spark_write_plan(
+                featureset=featureset,
+                targets=targets,
+                key_columns=key_columns,
+                timestamp_key=timestamp_key,
+                overwrite=overwrite,
+            )
+            # the writes use the session of a Spark dataframe source
+            write_session = (
+                get_spark_dataframe_session(source)
+                if isinstance(source, pyspark.sql.DataFrame)
+                else spark
+            )
+            mlrun.datastore.spark_utils.validate_hadoop_options(
+                session=write_session,
+                spark_options_list=[
+                    _get_source_spark_options(source),
+                    *[
+                        spark_options
+                        for _, spark_options in write_plan
+                        if spark_options is not None
+                    ],
+                ],
+            )
+            featureset.purge_targets(target_names=purge_target_names, silent=True)
+
         if isinstance(source, pd.DataFrame):
             df = spark.createDataFrame(source)
         elif isinstance(source, pyspark.sql.DataFrame):
@@ -640,36 +672,12 @@ def _ingest_with_spark(
                 df.status_code, df.body.split(": ")[1]
             )
 
-        key_columns = list(featureset.spec.entities.keys())
-        targets = targets or featureset.spec.targets
-        write_plan = None
-        if purge_target_names is not None:
-            # validate the options of all targets before purging the existing target data
-            write_plan = _prepare_spark_write_plan(
-                df=df,
-                featureset=featureset,
-                targets=targets,
-                key_columns=key_columns,
-                timestamp_key=timestamp_key,
-                overwrite=overwrite,
-            )
-            mlrun.datastore.spark_utils.validate_s3a_hadoop_options(
-                session=get_spark_dataframe_session(df),
-                spark_options_list=[
-                    spark_options
-                    for _, spark_options in write_plan
-                    if spark_options is not None
-                ],
-            )
-            featureset.purge_targets(target_names=purge_target_names, silent=True)
-
         df.persist()
 
         _infer_from_static_df(df, featureset, options=infer_options)
 
         if write_plan is None:
             write_plan = _prepare_spark_write_plan(
-                df=df,
                 featureset=featureset,
                 targets=targets,
                 key_columns=key_columns,
@@ -679,7 +687,13 @@ def _ingest_with_spark(
 
         for target, spark_options in write_plan:
             if spark_options is None:
-                # passthrough offline target, ingest doesn't write it
+                # passthrough offline target, ingest only checks the special columns and doesn't write it
+                check_special_columns_exists(
+                    spark_df=df,
+                    entities=featureset.spec.entities,
+                    timestamp_key=timestamp_key,
+                    label_column=featureset.spec.label_column,
+                )
                 continue
             df_to_write = df
             df_to_write = target.prepare_spark_df(
@@ -735,7 +749,7 @@ def _ingest_with_spark(
 
 
 def _prepare_spark_write_plan(
-    df, featureset, targets, key_columns, timestamp_key, overwrite
+    featureset, targets, key_columns, timestamp_key, overwrite
 ) -> list[tuple[BaseStoreTarget, dict | None]]:
     """Assign the target run IDs and resolve the target drivers and their Spark options.
 
@@ -751,17 +765,26 @@ def _prepare_spark_write_plan(
             target = get_target_driver(target, featureset)
         target.set_resource(featureset)
         if featureset.spec.passthrough and target.is_offline:
-            mlrun.datastore.spark_utils.check_special_columns_exists(
-                spark_df=df,
-                entities=featureset.spec.entities,
-                timestamp_key=timestamp_key,
-                label_column=featureset.spec.label_column,
-            )
             write_plan.append((target, None))
             continue
         spark_options = target.get_spark_options(key_columns, timestamp_key, overwrite)
         write_plan.append((target, spark_options))
     return write_plan
+
+
+def _get_source_spark_options(source) -> dict:
+    """Get the Spark options a source declares for its read, without reading it.
+
+    :param source: The ingestion source: a source driver, or a pandas or Spark dataframe.
+    :return: The source's Spark options, or {} for a dataframe.
+    """
+    if not isinstance(source, BaseSourceDriver):
+        return {}
+    try:
+        return source.get_spark_options()
+    except NotImplementedError:
+        # some sources (e.g. BigQuerySource) build their options when reading, from these
+        return source.attributes.get("spark_options") or {}
 
 
 def _post_ingestion(context, featureset, spark=None):

@@ -26,6 +26,7 @@ _S3A_ENDPOINT_KEY_PATTERN = re.compile(r"fs\.s3a\.(bucket\.[^.]+\.)?endpoint")
 _ROOT_URL_PATTERN = re.compile(r"https?://[^/?#]+")
 _HADOOP_SPARK_OPTION_PREFIX = "spark.hadoop."
 _S3A_SPARK_OPTION_PREFIX = f"{_HADOOP_SPARK_OPTION_PREFIX}fs.s3a."
+_GCS_PROJECT_ID_SPARK_OPTION = f"{_HADOOP_SPARK_OPTION_PREFIX}fs.gs.project.id"
 
 
 def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str]:
@@ -40,36 +41,46 @@ def spark_session_update_hadoop_options(session, spark_options) -> dict[str, str
     hadoop_conf = session.sparkContext._jsc.hadoopConfiguration()
     # validate all the options before setting any of them
     hadoop_assignments, non_hadoop_spark_options = _plan_hadoop_options(
-        hadoop_conf=hadoop_conf, spark_options=spark_options, pending_values={}
+        hadoop_conf=hadoop_conf, spark_options=spark_options
     )
     for key, value in hadoop_assignments:
         hadoop_conf.set(key, value)
     return non_hadoop_spark_options
 
 
-def validate_s3a_hadoop_options(session, spark_options_list: list[dict]) -> None:
+def validate_hadoop_options(session, spark_options_list: list[dict]) -> None:
     """
-    Check that S3A Hadoop options don't conflict with the session's Hadoop configuration, or
-    with each other, without changing the session. The option dicts are checked in order, as if
-    each were applied after the previous ones. Only "spark.hadoop.fs.s3a." options are checked.
+    Check that the Hadoop options of several Spark option dicts don't conflict with the session's
+    Hadoop configuration, or with each other, without changing the session. The dicts are checked
+    in order, as if each were applied after the previous ones: their assignments are replayed on a
+    copy of the session's Hadoop configuration, so a "${...}" reference in a preset value resolves
+    as it would when the options are applied.
+
+    A dict with the internal GCS service account option contributes only its S3A options and the
+    GCS project ID, since applying it may rewrite its GCS authentication options. GCS credentials
+    are never installed. Non-Hadoop options are ignored.
 
     :param session:            The Spark session whose Hadoop configuration the options would update.
     :param spark_options_list: Spark option dicts, in the order they would be applied.
     :raise MLRunInvalidArgumentError: If an option conflicts with a preset or earlier value.
     """
+    hadoop_spark_options_list = [
+        _get_validated_hadoop_spark_options(spark_options=spark_options)
+        for spark_options in spark_options_list
+    ]
+    if not any(hadoop_spark_options_list):
+        return
     hadoop_conf = session.sparkContext._jsc.hadoopConfiguration()
-    pending_values = {}
-    for spark_options in spark_options_list:
-        s3a_spark_options = {
-            key: value
-            for key, value in spark_options.items()
-            if key.startswith(_S3A_SPARK_OPTION_PREFIX)
-        }
-        _plan_hadoop_options(
-            hadoop_conf=hadoop_conf,
-            spark_options=s3a_spark_options,
-            pending_values=pending_values,
+    # Hadoop's copy constructor keeps the raw values, so get() on the copy substitutes as on the original
+    hadoop_conf_copy = session.sparkContext._jvm.org.apache.hadoop.conf.Configuration(
+        hadoop_conf
+    )
+    for hadoop_spark_options in hadoop_spark_options_list:
+        hadoop_assignments, _ = _plan_hadoop_options(
+            hadoop_conf=hadoop_conf_copy, spark_options=hadoop_spark_options
         )
+        for key, value in hadoop_assignments:
+            hadoop_conf_copy.set(key, value)
 
 
 def check_special_columns_exists(
@@ -99,16 +110,35 @@ def check_special_columns_exists(
         )
 
 
+def _get_validated_hadoop_spark_options(spark_options: dict) -> dict:
+    """Select the Hadoop options of a Spark option dict that validate_hadoop_options replays.
+
+    :param spark_options: Spark options, where Hadoop options have the "spark.hadoop." prefix.
+    :return: The S3A options and the GCS project ID for a dict with the internal GCS service account
+             option, otherwise all the Hadoop options.
+    """
+    if GCS_SERVICE_ACCOUNT_OPTION in spark_options:
+        return {
+            key: value
+            for key, value in spark_options.items()
+            if key.startswith(_S3A_SPARK_OPTION_PREFIX)
+            or key == _GCS_PROJECT_ID_SPARK_OPTION
+        }
+    return {
+        key: value
+        for key, value in spark_options.items()
+        if key.startswith(_HADOOP_SPARK_OPTION_PREFIX)
+    }
+
+
 def _plan_hadoop_options(
-    hadoop_conf, spark_options: dict, pending_values: dict[str, str]
+    hadoop_conf, spark_options: dict
 ) -> tuple[list[tuple[str, str]], dict]:
     """Check the Hadoop options of a Spark option dict against the Hadoop configuration, without
     changing it, and split the dict into Hadoop assignments and non-Hadoop options.
 
-    :param hadoop_conf:    The session's Hadoop configuration, only read.
-    :param spark_options:  Spark options, where Hadoop options have the "spark.hadoop." prefix.
-    :param pending_values: Hadoop values assigned by earlier options and not yet set. Read before the
-                           Hadoop configuration, and updated with this dict's assignments.
+    :param hadoop_conf:   A Hadoop configuration, only read.
+    :param spark_options: Spark options, where Hadoop options have the "spark.hadoop." prefix.
     :return: The Hadoop (key, value) assignments in order, and the non-Hadoop options.
     """
     hadoop_assignments = []
@@ -118,10 +148,7 @@ def _plan_hadoop_options(
             non_hadoop_spark_options[key] = value
             continue
         key = key[len(_HADOOP_SPARK_OPTION_PREFIX) :]
-        if key in pending_values:
-            original_value = pending_values[key]
-        else:
-            original_value = hadoop_conf.get(key, None)
+        original_value = hadoop_conf.get(key, None)
         if original_value and original_value != value:
             if _is_equivalent_s3a_endpoint(
                 key=key, value_a=original_value, value_b=value
@@ -134,7 +161,6 @@ def _plan_hadoop_options(
                 f"This issue arises if 'spark.hadoop.{key}' has been preset in the Spark session, "
                 "or when using datastore profiles with differing security settings for this particular key."
             )
-        pending_values[key] = value
         hadoop_assignments.append((key, value))
     return hadoop_assignments, non_hadoop_spark_options
 

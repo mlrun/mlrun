@@ -238,9 +238,11 @@ def make_buildah_pod(
     :param inline_path:        Destination filename for ``inline_code`` (default ``main.py``).
     :param requirements:       The resolved requirements list to stage, if any.
     :param requirements_path:  Path of the requirements file inside the build context.
-    :param secret_name:        A docker-config secret to merge into the authfile, if any - covers
-                               whichever registries it has entries for; a cloud provider covering a
-                               *different* registry still gets credential exchange (ML-12988).
+    :param secret_name:        Docker-config secret(s) to merge into the authfile, if any - a single name
+                               or a comma-separated list, where a later secret wins over an earlier one
+                               for the same registry. Covers whichever registries they have entries for;
+                               a cloud provider covering a *different* registry still gets credential
+                               exchange (ML-12988).
     :param name:               The build pod's base name.
     :param verbose:            Whether to run Buildah with ``--log-level debug``.
     :param builder_env:        Build-time env vars, rendered as ``--build-arg`` (value read from env).
@@ -301,7 +303,13 @@ def make_buildah_pod(
         project_default_function_node_selector,
         auth_info,
     )
-    if push_cloud_provider or pull_cloud_provider:
+    secret_names = base.parse_secret_names(secret_name)
+    # several secrets are merged into one authfile by an init container, so they need the same writable
+    # emptyDir as the cloud credential exchange; a lone secret with no cloud registry is mounted directly.
+    needs_merged_authfile = bool(
+        push_cloud_provider or pull_cloud_provider or len(secret_names) > 1
+    )
+    if needs_merged_authfile:
         # the registry-auth emptyDir gets written to by containers with no explicit (and thus
         # inconsistent) UID - a pod-wide fsGroup makes kubelet chown it group-owned regardless of
         # who wrote it, so every writer can merge into it via group access (see
@@ -368,22 +376,23 @@ def make_buildah_pod(
     if config.is_pip_ca_configured():
         _mount_pip_ca(buildah_pod)
 
-    if push_cloud_provider or pull_cloud_provider:
+    if needs_merged_authfile:
         # an emptyDir, not the container's own root filesystem: confirmed on a live GKE cluster
         # that the rootless build user can't mkdir at the image's filesystem root ("/auth: Permission
         # denied") - the mount is what actually guarantees a writable path, regardless of provider.
         # For ECR/ACR it's also how the init container(s) below hand the authfile to this container.
         buildah_pod.mount_empty(name="registry-auth", mount_path=_AUTHFILE_DIR)
-        if secret_name:
-            # mounted read-only elsewhere, then copied in as the first init container (ML-12988) -
-            # see registry_auth.append_secret_authfile_init_container.
-            buildah_pod.mount_secret(
-                secret_name,
-                registry_auth.SECRET_AUTHFILE_DIR,
-                items=[{"key": ".dockerconfigjson", "path": "config.json"}],
-            )
+        if secret_names:
+            # each mounted read-only in its own directory, then merged in as the first init container
+            # (ML-12988) - see registry_auth.append_secret_authfile_init_container.
+            for index, name in enumerate(secret_names):
+                buildah_pod.mount_secret(
+                    name,
+                    os.path.dirname(registry_auth.secret_authfile_path(index)),
+                    items=[{"key": ".dockerconfigjson", "path": "config.json"}],
+                )
             registry_auth.append_secret_authfile_init_container(
-                buildah_pod, _AUTHFILE_PATH
+                buildah_pod, _AUTHFILE_PATH, secret_count=len(secret_names)
             )
         # GAR/GCR gets no init container - the authfile is written just-in-time by this container's
         # own script (see _build_script), into the mount above rather than the root filesystem, for
@@ -419,10 +428,10 @@ def make_buildah_pod(
                     _AUTHFILE_PATH,
                     **container_name_kwargs,
                 )
-    elif secret_name:
-        # no cloud provider involved - mount the secret directly as the authfile, unchanged.
+    elif secret_names:
+        # no cloud provider involved and a single secret - mount it directly as the authfile, unchanged.
         buildah_pod.mount_secret(
-            secret_name,
+            secret_names[0],
             _AUTHFILE_DIR,
             items=[{"key": ".dockerconfigjson", "path": "config.json"}],
         )

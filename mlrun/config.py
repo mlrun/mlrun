@@ -622,6 +622,10 @@ default_config = {
             # dockerconfigjson type secret to attach to kaniko pod.
             # For amazon ECR, the secret is expected to provide AWS credentials. Leave empty to use EC2 IAM policy.
             # https://github.com/GoogleContainerTools/kaniko#pushing-to-amazon-ecr
+            # With the buildah backend this may be a comma-separated list of secrets, merged per registry host
+            # into one authfile. Names are trimmed and empty items ignored. A function's own build secret is
+            # added after them, and a later secret wins over an earlier one for the same registry host.
+            # Kaniko and the nuclio deployer's pull secret before nuclio 1.17.9 support a single secret only.
             "docker_registry_secret": "",
             # whether to allow the docker registry we're pulling from to be insecure. "enabled", "disabled" or "auto"
             # which will resolve by the existence of secret

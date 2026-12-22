@@ -250,18 +250,26 @@ def cleared_orca_fields(
 
 def changed_mlrun_fields(project_spec: dict, baseline_spec: dict | None) -> list[str]:
     """List the MLRun-only spec fields (everything but the ones Orca owns) that differ between
-    two project spec dicts. Empty and missing values are equal.
+    two project spec dicts. Empty and missing values are equal, and so are dicts that differ only
+    in ``None`` entries.
 
     :param project_spec: The spec being saved.
-    :param baseline_spec: The stored spec, or ``None`` if there is none.
+    :param baseline_spec: The stored spec, or ``None`` if there is none. Without one, the
+        defaults of a new project (e.g. ``model_monitoring``) count as unchanged.
     :return: The names of the changed fields, sorted.
     """
-    baseline_spec = baseline_spec or {}
+    fields = project_spec.keys()
+    if baseline_spec is None:
+        # A field the spec leaves out gets its default
+        baseline_spec = mlrun.common.schemas.ProjectSpec().dict()
+    else:
+        fields |= baseline_spec.keys()
     return sorted(
         field
-        for field in project_spec.keys() | baseline_spec.keys()
+        for field in fields
         if field not in ORCA_SPEC_FIELDS
-        and (project_spec.get(field) or None) != (baseline_spec.get(field) or None)
+        and _comparable_mlrun_value(project_spec.get(field))
+        != _comparable_mlrun_value(baseline_spec.get(field))
     )
 
 
@@ -292,6 +300,12 @@ def split_patch(patch: dict) -> tuple[dict, dict]:
         if mlrun_part:
             mlrun_patch[section] = mlrun_part
     return orca_patch, mlrun_patch
+
+
+def _comparable_mlrun_value(value):
+    if isinstance(value, dict):
+        value = {key: item for key, item in value.items() if item is not None}
+    return value or None
 
 
 def _comparable_orca_fields(project: ProjectLike) -> dict:

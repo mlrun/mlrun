@@ -127,6 +127,7 @@ class Member(abc.ABC):
         project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo = mlrun.common.schemas.AuthInfo(),
         wait_for_completion: bool = True,
+        mlrun_fields_only: bool = False,
     ) -> tuple[mlrun.common.schemas.Project | None, bool]:
         pass
 

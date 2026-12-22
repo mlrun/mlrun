@@ -343,6 +343,63 @@ def test_store_project_orca_leader_updates_orca_only_when_common_fields_change(
     assert stored_project.spec.params == params
 
 
+def test_store_project_orca_leader_mlrun_fields_only_flag(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    # The caller already updated Orca, and MLRun's row is behind (e.g. a failed fan-out)
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(db, _generate_project())
+    leader_client = _mock_orca_leader(projects_follower)
+    project = _generate_project(description="new description", labels={"team": "ml"})
+    project.spec.params = {"lr": "0.1"}
+
+    stored_project, running_in_background = projects_follower.store_project(
+        db, project.metadata.name, project, mlrun_fields_only=True
+    )
+
+    assert running_in_background is False
+    leader_client.update_project.assert_not_called()
+    leader_client.store_project.assert_not_called()
+    assert stored_project.spec.params == {"lr": "0.1"}
+    # the common fields stay as stored, Orca's fan-out or reconciliation updates them
+    assert stored_project.spec.description == "some description"
+    assert not stored_project.metadata.labels
+
+
+@pytest.mark.parametrize(
+    "stored_state, expected_error",
+    [
+        (None, mlrun.errors.MLRunNotFoundError),
+        (
+            mlrun.common.schemas.ProjectState.creating,
+            mlrun.errors.MLRunPreconditionFailedError,
+        ),
+    ],
+    ids=["missing", "creating"],
+)
+def test_store_project_orca_leader_mlrun_fields_only_flag_never_creates(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+    stored_state: mlrun.common.schemas.ProjectState | None,
+    expected_error: type[Exception],
+):
+    db = orca_follower_session
+    if stored_state is not None:
+        services.api.crud.Projects().create_project(
+            db, _generate_project(state=stored_state)
+        )
+    leader_client = _mock_orca_leader(projects_follower)
+
+    with pytest.raises(expected_error):
+        projects_follower.store_project(
+            db, "project-name", _generate_project(), mlrun_fields_only=True
+        )
+
+    leader_client.update_project.assert_not_called()
+    leader_client.store_project.assert_not_called()
+
+
 def test_patch_project_orca_leader_mlrun_fields_only_skips_leader(
     orca_follower_session: sqlalchemy.orm.Session,
     projects_follower: framework.utils.projects.follower.Member,
@@ -392,7 +449,7 @@ def test_store_project_orca_leader_local_write_failure(
 
     if expected_error is mlrun.errors.MLRunProjectPartialSaveError:
         assert str(exc.value) == (
-            "Project 'project-name': description were saved. MLRun settings (params) "
+            "Project 'project-name': description was saved. MLRun settings (params) "
             "were not saved: busy. Run project.save() again to apply them."
         )
 

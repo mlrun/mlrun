@@ -167,6 +167,7 @@ class Member(
         project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo = mlrun.common.schemas.AuthInfo(),
         wait_for_completion: bool = True,
+        mlrun_fields_only: bool = False,
     ) -> tuple[mlrun.common.schemas.Project | None, bool]:
         self._validate_project(project)
         if framework.utils.helpers.is_request_from_leader(
@@ -175,6 +176,12 @@ class Member(
             services.api.crud.Projects().store_project(db_session, name, project)
             return project, False
         elif self._leader_name == "orca":
+            if mlrun_fields_only:
+                # The caller already updated the fields Orca owns in Orca
+                services.api.crud.Projects().store_project_mlrun_fields(name, project)
+                return framework.db.session.run_function_with_new_db_session(
+                    self.get_project, name, auth_info
+                ), False
             try:
                 stored_project = self.get_project(db_session, name, auth_info)
             except mlrun.errors.MLRunNotFoundError:

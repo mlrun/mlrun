@@ -235,8 +235,9 @@ class MLRunProjectPartialSaveError(MLRunRuntimeError):
         self.op_id = op_id
         self.state = state
         mlrun_fields = f" ({', '.join(not_saved_fields)})" if not_saved_fields else ""
+        verb = "was" if len(saved_fields) == 1 else "were"
         super().__init__(
-            f"Project '{project_name}': {', '.join(saved_fields)} were saved. MLRun settings"
+            f"Project '{project_name}': {', '.join(saved_fields)} {verb} saved. MLRun settings"
             f"{mlrun_fields} were not saved: {err_to_str(cause)}. Run project.save() again "
             "to apply them."
         )

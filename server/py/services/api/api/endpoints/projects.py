@@ -94,6 +94,9 @@ async def store_project(
     # TODO: we're in a http request context here, therefore it doesn't make sense that by default it will hold the
     #  request until the process will be completed - after UI supports waiting - change default to False
     wait_for_completion: bool = fastapi.Query(True, alias="wait-for-completion"),
+    # With Orca as the leader: store only the MLRun-only fields, for a caller that already
+    # updated the fields Orca owns in Orca
+    mlrun_fields_only: bool = fastapi.Query(False, alias="mlrun-fields-only"),
     auth_info: mlrun.common.schemas.AuthInfo = fastapi.Depends(
         framework.api.deps.authenticate_request
     ),
@@ -111,6 +114,7 @@ async def store_project(
         project,
         auth_info,
         wait_for_completion=wait_for_completion,
+        mlrun_fields_only=mlrun_fields_only,
     )
     if is_running_in_background:
         return fastapi.Response(status_code=http.HTTPStatus.ACCEPTED.value)

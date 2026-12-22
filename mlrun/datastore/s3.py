@@ -205,8 +205,11 @@ class S3Store(DataStore):
             res[f"spark.hadoop.fs.s3a{bucket_str}.access.key"] = st.get("key")
         if st.get("secret"):
             res[f"spark.hadoop.fs.s3a{bucket_str}.secret.key"] = st.get("secret")
-        if st.get("endpoint_url"):
-            res[f"spark.hadoop.fs.s3a{bucket_str}.endpoint"] = st.get("endpoint_url")
+        # read the endpoint from the store-local secrets (e.g. a datastore profile) only,
+        # so that ambient or run-wide S3 defaults don't override explicit Spark settings
+        endpoint_url = self._secrets.get("AWS_ENDPOINT_URL_S3")
+        if endpoint_url:
+            res[f"spark.hadoop.fs.s3a{bucket_str}.endpoint"] = endpoint_url
         if st.get("profile"):
             res[f"spark.hadoop.fs.s3a{bucket_str}.aws.profile"] = st.get("profile")
         return res

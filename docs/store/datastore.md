@@ -245,9 +245,28 @@ The equivalent to this parameter in environment authentication is "DATABRICKS_TO
 * `GOOGLE_APPLICATION_CREDENTIALS` &mdash; Path to the application credentials to use (in the form of a JSON file). This can
 be used if this file is located in a location on shared storage, accessible to pods executing MLRun jobs.
 * `GCP_CREDENTIALS` &mdash; When the credentials file cannot be mounted to the pod, this secret or environment variable
-may contain the contents of this file. If configured in the function pod, MLRun dumps its contents to a temporary file 
-and points `GOOGLE_APPLICATION_CREDENTIALS` at it. An exception is `BigQuerySource`, which passes `GCP_CREDENTIALS`'s
-contents directly to the query engine.
+can contain the contents of this file. `GCP_CREDENTIALS` takes precedence over `GOOGLE_APPLICATION_CREDENTIALS`.
+`BigQuerySource` passes `GCP_CREDENTIALS`'s contents directly to the query engine.
+
+### GCS credentials in Spark
+
+When Spark reads or writes GCS data through MLRun sources and targets, MLRun passes the service account to the
+Spark GCS connector itself, on the driver and on the executors:
+* Spark 4 (the Apache `hadoop-gcp` connector) &mdash; MLRun writes the service account to a private keyfile and ships
+it to the executors.
+* Spark 3 (the `gcs-connector` 2.x connector) &mdash; MLRun uses the connector's inline service account settings.
+
+Limitations on Spark 4:
+* GCS auth that you configure in the Spark session (`spark.hadoop.fs.gs.auth.*`, or the `spark_conf` or `hadoop_conf`
+of the function) takes precedence over MLRun's credentials.
+* The credentials apply only to buckets that the Spark application hasn't opened yet.
+* MLRun doesn't detect GCS auth that you set without the `spark.hadoop.` prefix, for example with
+`spark.conf.set("fs.gs.auth.type", ...)` or as a read or write option.
+* MLRun passes only credentials of type `service_account` to the connector. Other credential types, such as an
+authorized user or an external account, leave the connector's default auth in place.
+* MLRun ships a credentials file referred to by `GOOGLE_APPLICATION_CREDENTIALS` as a private copy, not its path.
+* A Spark application can use one service account. Using two different service accounts in the same Spark
+application raises an error.
 
 ### GCS datastore profile
 

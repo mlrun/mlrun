@@ -433,12 +433,12 @@ class LoggingCallback(Callback):
                         value = value[key]
                     else:
                         value = getattr(value, key)
-                except KeyError or IndexError or AttributeError as KeyChainError:
-                    raise KeyChainError(
+                except (KeyError, IndexError, AttributeError) as error:
+                    raise type(error)(
                         f"Error during getting a hyperparameter value with the key chain {key_chain}. "
                         f"The {value.__class__} in it does not have the following key/index from the key provided: "
                         f"{key}"
-                    )
+                    ) from error
 
         # Parse the value:
         if isinstance(value, tf.Tensor | tf.Variable) or (

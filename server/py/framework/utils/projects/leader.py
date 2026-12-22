@@ -95,7 +95,9 @@ class Member(
         project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo = mlrun.common.schemas.AuthInfo(),
         wait_for_completion: bool = True,
+        mlrun_fields_only: bool = False,
     ) -> tuple[mlrun.common.schemas.ProjectOut | None, bool]:
+        # mlrun_fields_only applies only when Orca is the leader
         self._enrich_and_validate(project)
         self._validate_body_and_path_names_matches(name, project)
         self._run_on_all_followers(

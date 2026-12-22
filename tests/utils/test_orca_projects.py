@@ -411,3 +411,13 @@ def test_resolve_project_body_sends_cleared_fields_as_empty():
     assert body["labels"] == {"keep": "1"}
     # without cleared fields an empty value is left out, so Orca keeps the stored one
     assert "description" not in orca_projects.resolve_project_body(project, "op-1")
+
+
+def test_changed_mlrun_fields_without_baseline_ignores_new_project_defaults():
+    sdk_spec = mlrun.projects.project.MlrunProject.from_dict(
+        {"metadata": {"name": "p1"}, "spec": {"params": {"lr": "0.1"}}}
+    ).to_dict()["spec"]
+    server_spec = mlrun.common.schemas.ProjectSpec(params={"lr": "0.1"}).dict()
+
+    for spec in (sdk_spec, server_spec):
+        assert orca_projects.changed_mlrun_fields(spec, None) == ["params"]

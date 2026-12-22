@@ -1263,11 +1263,7 @@ class TestStoreNewProjectMLRunFields(
             "saved. If the project comes online, run project.save() to save them",
         )
         assert warning.call_args.kwargs["project"] == "proj"
-        assert warning.call_args.kwargs["not_saved_fields"] == [
-            "model_monitoring",
-            "params",
-            "source",
-        ]
+        assert warning.call_args.kwargs["not_saved_fields"] == ["params", "source"]
         assert "not found" in warning.call_args.kwargs["exc"]
 
 

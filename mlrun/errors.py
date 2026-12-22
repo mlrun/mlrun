@@ -256,8 +256,9 @@ class MLRunProjectPartialSaveError(MLRunRuntimeError):
                 "then run project.save()."
             )
         else:
+            verb = "was" if len(saved_fields or []) == 1 else "were"
             message = (
-                f"Project '{project_name}': {', '.join(saved_fields or [])} were saved. MLRun "
+                f"Project '{project_name}': {', '.join(saved_fields or [])} {verb} saved. MLRun "
                 f"settings{mlrun_fields} were not saved: {err_to_str(cause)}. Run "
                 "project.save() again to apply them."
             )

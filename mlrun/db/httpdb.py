@@ -3500,8 +3500,8 @@ class HTTPRunDB(RunDBInterface):
         """Store a project in the DB. This operation will overwrite existing project of the same name if exists.
 
         When Orca manages projects, Orca is updated (and waited for) only if the fields it owns
-        changed compared with the project stored in MLRun. The full project is then stored in
-        MLRun, which keeps the MLRun-only fields (params, source, node selector, ...).
+        changed compared with the project stored in MLRun. MLRun then stores only the MLRun-only
+        fields (params, source, node selector, ...), and doesn't update Orca again.
 
         :raises mlrun.errors.MLRunProjectPartialSaveError: Orca was updated but storing the project
             in MLRun failed. The error carries the project's new ``op_id``.
@@ -3529,8 +3529,8 @@ class HTTPRunDB(RunDBInterface):
                     project_like, baseline
                 ),
             )
-            # If MLRun hasn't applied this update yet, the server forwards it again, so it
-            # needs the new CAS token
+            # A server without mlrun-fields-only forwards the update again, so it needs the new
+            # CAS token
             project = {
                 **project,
                 "status": {
@@ -3540,7 +3540,7 @@ class HTTPRunDB(RunDBInterface):
             }
 
         try:
-            stored = self._store_project_in_api(name, project)
+            stored = self._store_project_in_api(name, project, mlrun_fields_only=True)
         except Exception as exc:
             if orca_project is None:
                 raise
@@ -3556,12 +3556,8 @@ class HTTPRunDB(RunDBInterface):
                 state=orca_project.status.state,
             ) from exc
 
-        # A different op_id means the server applied a newer Orca update than the baseline, so it
-        # is kept. Otherwise MLRun's row is behind this update.
-        baseline_op_id = baseline.status.op_id if baseline else None
-        if orca_project is not None and stored.status.op_id == baseline_op_id:
-            stored.status.op_id = orca_project.status.op_id
-            stored.status.state = orca_project.status.state
+        if orca_project is not None:
+            self._apply_orca_result(stored, orca_project, baseline)
         return stored
 
     def patch_project(
@@ -3592,6 +3588,10 @@ class HTTPRunDB(RunDBInterface):
         if not orca_patch:
             return self._patch_project_in_api(name, mlrun_patch, patch_mode)
 
+        try:
+            baseline = self.get_project(name)
+        except mlrun.errors.MLRunNotFoundError:
+            baseline = None
         orca_project = projects_client.patch_project(
             name,
             orca_patch,
@@ -3619,10 +3619,7 @@ class HTTPRunDB(RunDBInterface):
                     op_id=orca_project.status.op_id,
                     state=orca_project.status.state,
                 ) from exc
-        # MLRun's row may not have applied Orca's patch yet, and a patch of MLRun-only fields never
-        # makes the server update Orca, so Orca's op_id is the latest
-        patched.status.op_id = orca_project.status.op_id
-        patched.status.state = orca_project.status.state
+        self._apply_orca_result(patched, orca_project, baseline)
         return patched
 
     def create_project(
@@ -3688,7 +3685,7 @@ class HTTPRunDB(RunDBInterface):
             },
         }
         try:
-            return self._store_project_in_api(name, project)
+            return self._store_project_in_api(name, project, mlrun_fields_only=True)
         except Exception as exc:
             raise mlrun.errors.MLRunProjectPartialSaveError(
                 project_name=name,
@@ -3699,8 +3696,26 @@ class HTTPRunDB(RunDBInterface):
                 state=orca_project.status.state,
             ) from exc
 
+    @staticmethod
+    def _apply_orca_result(
+        project: mlrun.projects.MlrunProject,
+        orca_project: mlrun.projects.MlrunProject,
+        baseline: mlrun.projects.MlrunProject | None,
+    ) -> None:
+        # A different op_id means MLRun applied this or a newer Orca update, so it is kept.
+        # Otherwise MLRun's row is behind this update (e.g. Orca's fan-out to MLRun failed).
+        baseline_op_id = baseline.status.op_id if baseline else None
+        if project.status.op_id != baseline_op_id:
+            return
+        for field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS:
+            setattr(project.metadata, field, getattr(orca_project.metadata, field))
+        for field in mlrun.utils.orca_projects.ORCA_SPEC_FIELDS:
+            setattr(project.spec, field, getattr(orca_project.spec, field))
+        project.status.op_id = orca_project.status.op_id
+        project.status.state = orca_project.status.state
+
     def _store_project_in_api(
-        self, name: str, project: dict
+        self, name: str, project: dict, mlrun_fields_only: bool = False
     ) -> mlrun.projects.MlrunProject:
         path = f"projects/{name}"
         error_message = f"Failed storing project {name}"
@@ -3708,6 +3723,7 @@ class HTTPRunDB(RunDBInterface):
             "PUT",
             path,
             error_message,
+            params={"mlrun-fields-only": True} if mlrun_fields_only else None,
             body=dict_to_json(project),
         )
         if response.status_code == http.HTTPStatus.ACCEPTED:

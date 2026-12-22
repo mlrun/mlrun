@@ -3675,8 +3675,8 @@ class HTTPRunDB(RunDBInterface):
                 created=True,
             ) from exc
 
-        # The server forwards the common fields to Orca only if they differ from its row, and
-        # then needs the create's CAS token
+        # A server without mlrun-fields-only forwards the common fields to Orca if they differ
+        # from its row, and then needs the create's CAS token
         project = {
             **project,
             "status": {

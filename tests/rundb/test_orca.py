@@ -1131,6 +1131,8 @@ class TestHTTPRunDBOrcaProjectUpdate:
         )
         (put,) = self._calls(mock_api_call, "PUT")
         assert put.args[1] == "projects/p1"
+        # the server must not update Orca again
+        assert put.kwargs["params"] == {"mlrun-fields-only": True}
         body = json.loads(put.kwargs["body"])
         assert body["spec"]["params"] == {"lr": "0.1"}
         assert body["status"]["op_id"] == "op-a"

@@ -32,6 +32,7 @@ import mlrun.utils
 import mlrun.utils.version
 from mlrun import mlconf
 
+import framework.api.responses
 import framework.api.utils
 import framework.db.session
 import framework.middlewares
@@ -155,7 +156,7 @@ class Service(ABC):
             openapi_url=f"{self.service_prefix}/openapi.json",
             docs_url=f"{self.service_prefix}/docs",
             redoc_url=f"{self.service_prefix}/redoc",
-            default_response_class=fastapi.responses.ORJSONResponse,
+            default_response_class=framework.api.responses.JSONResponse,
             lifespan=self.lifespan,
         )
         self.app.state.mlrun_service_name = self.service_name

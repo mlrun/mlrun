@@ -2046,6 +2046,57 @@ class TestNuclioRuntime(TestRuntimeBase):
         ) = services.api.crud.runtimes.nuclio.function._compile_function_config(fn)
         assert deployed_config["spec"].get("imagePullSecrets") == expected_secret_name
 
+    @pytest.mark.parametrize(
+        "nuclio_version,registry_secret,expected_secrets,expected_secrets_list",
+        [
+            # nuclio versions that support multiple pull secrets get the whole list
+            (
+                "1.17.9",
+                "first-secret, second-secret",
+                None,
+                ["first-secret", "second-secret"],
+            ),
+            (
+                "1.17.10",
+                "first-secret,second-secret",
+                None,
+                ["first-secret", "second-secret"],
+            ),
+            # a repeated secret keeps its last position, as the Buildah resolution does
+            (
+                "1.17.10",
+                "first-secret,second-secret,first-secret",
+                None,
+                ["second-secret", "first-secret"],
+            ),
+            # older versions only take a single secret, so the first one is used
+            ("1.17.8", "first-secret, second-secret", "first-secret", None),
+            ("1.16.10", "first-secret, second-secret", "first-secret", None),
+            # a single secret keeps using the plain field on every version
+            ("1.17.10", "first-secret", "first-secret", None),
+            ("1.17.10", " first-secret ,", "first-secret", None),
+            # no usable secret name, nothing is set
+            ("1.17.10", " , ", None, None),
+        ],
+    )
+    def test_deploy_function_with_multiple_image_pull_secrets(
+        self, nuclio_version, registry_secret, expected_secrets, expected_secrets_list
+    ):
+        mlrun.mlconf.nuclio_version = nuclio_version
+        mlrun.mlconf.function.spec.image_pull_secret.default = ""
+        mlrun.mlconf.httpdb.builder.docker_registry_secret = registry_secret
+        fn = self._generate_runtime()
+
+        (
+            _,
+            _,
+            deployed_config,
+        ) = services.api.crud.runtimes.nuclio.function._compile_function_config(fn)
+        assert deployed_config["spec"].get("imagePullSecrets") == expected_secrets
+        assert (
+            deployed_config["spec"].get("imagePullSecretsList") == expected_secrets_list
+        )
+
     def test_nuclio_with_preemption_mode(self):
         fn = self._generate_runtime(self.runtime_kind)
         assert fn.spec.preemption_mode == "prevent"

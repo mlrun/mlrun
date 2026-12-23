@@ -23,6 +23,9 @@
 import base64
 import io
 import json
+import stat
+import subprocess
+import sys
 import unittest.mock
 
 import pytest
@@ -73,23 +76,107 @@ def _init_container(pod) -> object:
 
 
 def test_append_secret_authfile_init_container():
-    # ML-12988: copies the secret in via `cp` (no soft-fail - a misconfigured secret is a real
-    # error worth surfacing directly), using buildah_image since the main container always pulls it
-    # anyway - never the credential-exchange image, which a GAR-only build wouldn't otherwise need.
-    # Also chmods the copy group-writable: this init container gets no explicit security context,
-    # so its UID is never guaranteed to match whichever container merges into the file next - the
-    # pod's fsGroup (see make_buildah_pod) makes the group match regardless.
+    # ML-12988: merges the secrets in (no soft-fail - a misconfigured secret is a real error worth
+    # surfacing directly), using buildah_image since the main container always pulls it anyway -
+    # never the credential-exchange image, which a GAR-only build wouldn't otherwise need. The
+    # secrets are passed in priority order, each from its own mount directory.
     pod = framework.utils.singletons.k8s.BasePod(task_name="t", image="img")
-    registry_auth.append_secret_authfile_init_container(pod, "/auth/config.json")
+    registry_auth.append_secret_authfile_init_container(
+        pod, "/auth/config.json", secret_count=2
+    )
 
     container = _init_container(pod)
     assert container.name == "copy-registry-auth-secret"
     assert container.image == config.httpdb.builder.buildah_image
+    assert container.command[:2] == ["python3", "-c"]
+    assert container.args == [
+        "/auth/config.json",
+        "/auth-secret/0/config.json",
+        "/auth-secret/1/config.json",
+    ]
+
+
+def test_append_secret_authfile_init_container_single_secret_copies():
+    # a lone secret needs no merge, so it only relies on coreutils - not on the image's python3
+    pod = framework.utils.singletons.k8s.BasePod(task_name="t", image="img")
+    registry_auth.append_secret_authfile_init_container(
+        pod, "/auth/config.json", secret_count=1
+    )
+
+    container = _init_container(pod)
+    assert container.name == "copy-registry-auth-secret"
     assert container.command == ["/bin/sh", "-c"]
-    assert len(container.args) == 1
     script = container.args[0]
-    assert "cp /auth-secret/config.json /auth/config.json" in script
+    assert "cp /auth-secret/0/config.json /auth/config.json" in script
     assert "chmod 0660 /auth/config.json" in script
+
+
+def test_merge_secret_authfiles_script(tmp_path):
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    out = tmp_path / "out.json"
+    first.write_text(
+        json.dumps({"auths": {"a.io": {"auth": "a1"}, "shared.io": {"auth": "first"}}})
+    )
+    second.write_text(
+        json.dumps({"auths": {"b.io": {"auth": "b1"}, "shared.io": {"auth": "second"}}})
+    )
+    # stale content from a previous run must not leak into the merge
+    out.write_text(json.dumps({"auths": {"stale.io": {"auth": "x"}}}))
+
+    result = _run_merge_script(out, [first, second])
+
+    assert result.returncode == 0
+    assert json.loads(out.read_text()) == {
+        "auths": {
+            "a.io": {"auth": "a1"},
+            "b.io": {"auth": "b1"},
+            "shared.io": {"auth": "second"},
+        }
+    }
+    assert stat.S_IMODE(out.stat().st_mode) == 0o660
+
+
+def test_merge_secret_authfiles_script_only_merges_auths(tmp_path):
+    # credential helpers name binaries the Buildah image doesn't ship, so they are not carried over
+    source = tmp_path / "source.json"
+    out = tmp_path / "out.json"
+    source.write_text(
+        json.dumps(
+            {
+                "auths": {"a.io": {"auth": "a1"}},
+                "credHelpers": {"gcr.io": "gcloud"},
+                "credsStore": "store",
+            }
+        )
+    )
+
+    result = _run_merge_script(out, [source])
+
+    assert result.returncode == 0
+    assert json.loads(out.read_text()) == {"auths": {"a.io": {"auth": "a1"}}}
+
+
+def test_merge_secret_authfiles_script_secret_without_auths(tmp_path):
+    source = tmp_path / "source.json"
+    out = tmp_path / "out.json"
+    source.write_text(json.dumps({"credsStore": "store"}))
+
+    result = _run_merge_script(out, [source])
+
+    assert result.returncode == 0
+    assert json.loads(out.read_text()) == {"auths": {}}
+
+
+def test_merge_secret_authfiles_script_fails_on_malformed_secret(tmp_path):
+    malformed = tmp_path / "malformed.json"
+    malformed.write_text("not json")
+    out = tmp_path / "out.json"
+
+    result = _run_merge_script(out, [malformed])
+
+    assert result.returncode != 0
+    assert not out.exists()
 
 
 def test_append_ecr_credential_exchange_init_container():
@@ -249,3 +336,13 @@ def test_gar_credential_exchange_script_merges_existing_entry(tmp_path, monkeypa
     decoded = base64.b64decode(auths[registry]["auth"]).decode()
     assert decoded == "oauth2accesstoken:gcp-token"
     assert written["credHelpers"] == {"some.other.registry": "docker-credential-helper"}
+
+
+def _run_merge_script(out, sources) -> subprocess.CompletedProcess:
+    script = registry_auth.merge_secret_authfiles_script()
+    # -I: isolated mode, so nothing in the working directory can shadow a stdlib module
+    return subprocess.run(
+        [sys.executable, "-I", "-c", script, str(out), *map(str, sources)],
+        capture_output=True,
+        text=True,
+    )

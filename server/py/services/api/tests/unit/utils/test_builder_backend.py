@@ -37,6 +37,7 @@ from mlrun.runtimes import RuntimeKinds
 import framework.utils.singletons.k8s
 import services.api.utils.builder
 import services.api.utils.builder.buildah
+import services.api.utils.builder.kaniko
 
 
 def test_resolve_builder_backend_default_is_kaniko():
@@ -51,6 +52,30 @@ def test_resolve_builder_backend_unknown_raises(monkeypatch):
     monkeypatch.setattr(config.httpdb.builder, "builder_backend", "no-such-backend")
     with pytest.raises(mlrun.errors.MLRunInvalidArgumentError, match="no-such-backend"):
         services.api.utils.builder.resolve_builder_backend(_make_build_request())
+
+
+def test_kaniko_backend_rejects_multiple_secrets():
+    # Kaniko mounts a single registry secret, so a list must fail loudly instead of building a bad pod
+    function = mlrun.new_function("test", "test", kind=RuntimeKinds.job)
+    request = _make_build_request(
+        runtime_spec=function.spec, secret_name="first-secret,second-secret"
+    )
+    with pytest.raises(
+        mlrun.errors.MLRunInvalidArgumentError, match="Multiple registry secrets"
+    ):
+        services.api.utils.builder.KanikoBackend().make_build_pod(request)
+
+
+def test_kaniko_ecr_rejects_multiple_registry_secrets(monkeypatch):
+    # for ECR the secret is an AWS credentials file, which cannot be a list
+    monkeypatch.setattr(
+        config.httpdb.builder, "docker_registry_secret", "first-secret,second-secret"
+    )
+    pod = framework.utils.singletons.k8s.BasePod(task_name="t", image="img")
+    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
+        services.api.utils.builder.kaniko.configure_kaniko_ecr_env_and_init_container(
+            pod, "123456789012.dkr.ecr.us-east-1.amazonaws.com", "repo"
+        )
 
 
 def test_build_image_build_request_carries_raw_unrouted_source(monkeypatch):
@@ -440,6 +465,81 @@ def test_make_buildah_pod_authfile_when_secret():
     assert pod.spec.security_context is None
 
 
+def test_make_buildah_pod_multiple_secrets_are_merged_into_authfile():
+    buildah_pod = _make_buildah_pod(secret_name="server-secret,user-secret")
+    pod = buildah_pod.pod
+    container = pod.spec.containers[0]
+
+    assert "--authfile /auth/config.json" in container.args[0]
+    env = {env_var.name: env_var.value for env_var in container.env}
+    assert env["REGISTRY_AUTH_FILE"] == "/auth/config.json"
+    # the authfile is written by an init container, so it needs the shared fsGroup like cloud auth does
+    assert pod.spec.security_context.fs_group == 1000
+
+    secret_mounts = {
+        mount.name: mount.mount_path
+        for mount in container.volume_mounts
+        if mount.name in ("server-secret", "user-secret")
+    }
+    assert secret_mounts == {
+        "server-secret": "/auth-secret/0",
+        "user-secret": "/auth-secret/1",
+    }
+    assert [init.name for init in pod.spec.init_containers] == [
+        "copy-registry-auth-secret"
+    ]
+    # priority order: the later secret wins on an overlapping registry host
+    assert pod.spec.init_containers[0].args == [
+        "/auth/config.json",
+        "/auth-secret/0/config.json",
+        "/auth-secret/1/config.json",
+    ]
+
+
+def test_make_buildah_pod_duplicate_secrets_mounted_once():
+    buildah_pod = _make_buildah_pod(secret_name="my-docker-secret,my-docker-secret")
+    pod = buildah_pod.pod
+
+    assert [
+        volume.secret.secret_name for volume in pod.spec.volumes if volume.secret
+    ] == ["my-docker-secret"]
+    # a single secret with no cloud registry is still mounted directly as the authfile
+    assert not pod.spec.init_containers
+    assert pod.spec.security_context is None
+
+
+@pytest.mark.parametrize(
+    "registry,expected_init_containers",
+    [
+        # the secrets are merged first, so the cloud exchange lands on top of their entries
+        (
+            "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+            ["copy-registry-auth-secret", "registry-credential-exchange"],
+        ),
+        # GAR has no init container, its credentials are minted in the main container
+        ("us-docker.pkg.dev", ["copy-registry-auth-secret"]),
+    ],
+)
+def test_make_buildah_pod_multiple_secrets_and_cloud_provider_merge(
+    registry, expected_init_containers
+):
+    buildah_pod = _make_buildah_pod(
+        dest=f"{registry}/some-image:tag",
+        registry=registry,
+        secret_name="first-secret,second-secret,third-secret",
+    )
+    pod = buildah_pod.pod
+
+    assert [init.name for init in pod.spec.init_containers] == expected_init_containers
+    assert pod.spec.init_containers[0].args == [
+        "/auth/config.json",
+        "/auth-secret/0/config.json",
+        "/auth-secret/1/config.json",
+        "/auth-secret/2/config.json",
+    ]
+    assert pod.spec.security_context.fs_group == 1000
+
+
 @pytest.mark.parametrize(
     "registry,provider",
     [
@@ -468,7 +568,7 @@ def test_make_buildah_pod_secret_and_cloud_provider_merge(registry, provider):
     assert copy_container is not None
     assert copy_container.command == ["/bin/sh", "-c"]
     script = copy_container.args[0]
-    assert "cp /auth-secret/config.json /auth/config.json" in script
+    assert "cp /auth-secret/0/config.json /auth/config.json" in script
     assert "chmod 0660 /auth/config.json" in script
     # group-writable via the pod's fsGroup, not world-writable - see make_buildah_pod
     assert pod.spec.security_context.fs_group == 1000
@@ -478,7 +578,7 @@ def test_make_buildah_pod_secret_and_cloud_provider_merge(registry, provider):
         for mount in copy_container.volume_mounts
         if mount.name == "my-docker-secret"
     )
-    assert secret_mount.mount_path == "/auth-secret"
+    assert secret_mount.mount_path == "/auth-secret/0"
     # runs first, so cloud exchange below merges on top of the secret's own entries
     assert pod.spec.init_containers[0].name == "copy-registry-auth-secret"
 

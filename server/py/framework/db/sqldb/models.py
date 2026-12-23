@@ -20,7 +20,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-import orjson
+import meteorjson
 from sqlalchemy import (
     BOOLEAN,
     JSON,
@@ -605,15 +605,15 @@ with warnings.catch_warnings():
 
         @property
         def cron_trigger(self) -> mlrun.common.schemas.ScheduleCronTrigger:
-            return orjson.loads(self.cron_trigger_str)
+            return meteorjson.loads(self.cron_trigger_str)
 
         @cron_trigger.setter
         def cron_trigger(self, trigger: mlrun.common.schemas.ScheduleCronTrigger):
-            # orjson.dumps() returns bytes; binding bytes into this text column goes through
+            # meteorjson.dumps() returns bytes; binding bytes into this text column goes through
             # psycopg's bytea adapter on PostgreSQL, storing the bytea hex-escape string instead
             # of the JSON, so it fails to parse back on every read. MySQL/SQLite round-trip bytes
             # fine, which is why this only surfaced on Postgres - ML-12860.
-            self.cron_trigger_str = orjson.dumps(
+            self.cron_trigger_str = meteorjson.dumps(
                 trigger.dict(exclude_unset=True)
             ).decode()
 

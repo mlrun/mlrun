@@ -40,8 +40,8 @@ RUNS_API_ENDPOINT = "/projects/{project}/runs"
 def test_run_with_nan_in_body(db: Session, client: TestClient) -> None:
     """
     This test wouldn't pass if we were using FastAPI default JSONResponse which uses json.dumps to serialize jsons
-    It passes only because we changed to use fastapi.responses.ORJSONResponse by default which uses orjson.dumps
-    which do handles float("Nan")
+    It passes only because we changed to use framework.api.responses.JSONResponse by default
+    which does handle float("Nan")
     """
     run_with_nan_float = {
         "metadata": {"name": "run-name"},

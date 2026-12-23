@@ -257,6 +257,44 @@ def resolve_image_target(image_target: str, registry: str | None = None) -> str:
     return image_target
 
 
+def parse_secret_names(secret: str | None) -> list[str]:
+    """Split a comma-separated secret value into ordered, unique secret names.
+
+    Kubernetes secret names cannot contain commas. Empty items and surrounding whitespace are dropped. A
+    repeated name keeps its last position, so a later (higher priority) secret is never overridden by an
+    earlier duplicate.
+
+    :param secret: A single secret name or a comma-separated list of names.
+    :return:       The secret names, in priority order (later wins).
+    """
+    names: list[str] = []
+    for name in (secret or "").split(","):
+        name = name.strip()
+        if not name:
+            continue
+        # moving a repeated name to the end keeps the later occurrence's priority
+        if name in names:
+            names.remove(name)
+        names.append(name)
+    return names
+
+
+def single_secret_name(secret: str | None) -> str | None:
+    """Return the one secret name of a single-secret backend, normalized.
+
+    :param secret: A secret name, possibly padded or with empty list items.
+    :return:       The secret name, or ``None`` when ``secret`` holds no name.
+    :raises mlrun.errors.MLRunInvalidArgumentError: If ``secret`` lists more than one name.
+    """
+    names = parse_secret_names(secret)
+    if len(names) > 1:
+        raise mlrun.errors.MLRunInvalidArgumentError(
+            "Multiple registry secrets are only supported by the buildah builder backend"
+            f" (builder_backend={config.httpdb.builder.builder_backend})"
+        )
+    return names[0] if names else None
+
+
 def make_dockerfile(
     base_image: str,
     commands: list | None = None,
@@ -877,7 +915,28 @@ def _generate_function_image_name(project: str, name: str, tag: str) -> str:
 
 def _resolve_function_image_secret(
     resolved_target_image: str, secret: str | None = None
-) -> str:
+) -> str | None:
+    """Resolve the registry secret(s) a build uses, as a comma-separated string.
+
+    Buildah merges every secret into its authfile, so the server-configured secrets (no registry gating, the
+    authfile is keyed per host) come first and the user secret is added after them, winning on overlap. Other
+    backends take a single secret: the user secret replaces the server default, which applies only when the
+    target image is in the default registry.
+
+    :param resolved_target_image: The image the build pushes to.
+    :param secret:                The user-supplied secret name(s), if any.
+    :return:                      The resolved secret name(s), or ``None`` when no secret applies.
+    :raises mlrun.errors.MLRunInvalidArgumentError: If several secrets resolve for a single-secret backend.
+    """
+    if config.httpdb.builder.builder_backend == "buildah":
+        secret_names = parse_secret_names(
+            f"{config.httpdb.builder.docker_registry_secret or ''},{secret or ''}"
+        )
+        mlrun.utils.logger.debug(
+            "Resolved builder registry secrets", secret_names=secret_names
+        )
+        return ",".join(secret_names) or None
+
     if not secret:
         parsed_registry, _ = mlrun.utils.get_parsed_docker_registry()
 
@@ -888,4 +947,4 @@ def _resolve_function_image_secret(
             mlrun.common.constants.IMAGE_NAME_ENRICH_REGISTRY_PREFIX
         ):
             secret = config.httpdb.builder.docker_registry_secret
-    return secret
+    return single_secret_name(secret)

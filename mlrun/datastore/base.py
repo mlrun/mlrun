@@ -23,7 +23,7 @@ from typing import Union
 from urllib.parse import urlparse
 
 import fsspec
-import orjson
+import meteorjson
 import pandas as pd
 import pyarrow
 import pytz
@@ -884,7 +884,7 @@ class DataItem:
         elif suffix in [".yaml", ".txt", ".py"]:
             display.display(display.Pretty(self.get(encoding="utf-8")))
         elif suffix == ".json":
-            display.display(display.JSON(orjson.loads(self.get())))
+            display.display(display.JSON(meteorjson.loads(self.get())))
         elif suffix == ".md":
             display.display(display.Markdown(self.get(encoding="utf-8")))
         else:

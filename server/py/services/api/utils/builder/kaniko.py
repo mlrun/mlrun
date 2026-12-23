@@ -213,8 +213,11 @@ def make_kaniko_pod(
 
 
 def configure_kaniko_ecr_env_and_init_container(kaniko_pod, registry, repo):
+    registry_secret = base.single_secret_name(
+        config.httpdb.builder.docker_registry_secret
+    )
     # if no secret is given, assume ec2 instance has attached role which provides read/write access to ECR
-    assume_instance_role = not config.httpdb.builder.docker_registry_secret
+    assume_instance_role = not registry_secret
     region = registry.split(".")[3]
 
     # fail silently in order to ignore "repository already exists" errors
@@ -259,7 +262,7 @@ def configure_kaniko_ecr_env_and_init_container(kaniko_pod, registry, repo):
         )
         # mount the AWS credentials secret
         kaniko_pod.mount_secret(
-            config.httpdb.builder.docker_registry_secret,
+            registry_secret,
             path="/tmp/aws",
         )
 
@@ -297,6 +300,7 @@ class KanikoBackend:
             needs_source_fetch_init_container,
         ) = self._route_source(request)
         base.resolve_source_code_target_dir(request, source_to_copy=source_to_copy)
+        secret_name = base.single_secret_name(request.secret_name)
 
         dock = base.make_dockerfile(
             request.base_image,
@@ -321,7 +325,7 @@ class KanikoBackend:
             inline_path=request.inline_path,
             requirements=request.requirements,
             requirements_path=request.requirements_path,
-            secret_name=request.secret_name,
+            secret_name=secret_name,
             name=request.name,
             verbose=request.verbose,
             builder_env=request.builder_env_list,

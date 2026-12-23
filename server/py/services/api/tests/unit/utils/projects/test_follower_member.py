@@ -321,6 +321,24 @@ def orca_follower_session(
     return db
 
 
+def test_store_project_orca_leader_without_owner_keeps_stored_owner(
+    orca_follower_session: sqlalchemy.orm.Session,
+    projects_follower: framework.utils.projects.follower.Member,
+):
+    db = orca_follower_session
+    services.api.crud.Projects().create_project(db, _generate_project())
+    leader_client = _mock_orca_leader(projects_follower)
+    project = _generate_project(description="from git", owner=None)
+
+    projects_follower.store_project(db, project.metadata.name, project)
+
+    sent = leader_client.update_project.call_args.args[2]
+    assert sent.spec.owner == "some-owner"
+    assert sent.spec.description == "from git"
+    # the caller's object isn't changed
+    assert project.spec.owner is None
+
+
 @pytest.mark.parametrize(
     "description, params, expect_leader_call",
     [

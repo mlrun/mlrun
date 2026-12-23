@@ -865,6 +865,21 @@ class TestHTTPRunDBOrcaProjectUpdate:
         assert len(self._calls(mock_api_call, "PUT")) == 1
         assert stored.status.op_id == "op-new"
 
+    def test_store_without_owner_keeps_stored_owner(self, db):
+        # e.g. load_project of a project.yaml without spec.owner into an existing project
+        project = _stored_project_dict("op-a")
+        project["spec"]["owner"] = None
+        project["spec"]["description"] = "from git"
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, _stored_project_dict("op-a")):
+            db.store_project("p1", project)
+
+        sent = db._projects_client.update_project.call_args.args[1]
+        assert sent["spec"]["owner"] == "jsmith"
+        assert sent["spec"]["description"] == "from git"
+
     def test_store_common_field_change_uses_object_op_id_as_cas(self, db):
         project = _stored_project_dict("op-a", labels={"team": "ml"})
         db._projects_client.update_project.return_value = (

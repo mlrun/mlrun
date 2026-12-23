@@ -438,6 +438,10 @@ default_config = {
             # None defaults to httpdb.max_workers
             "connections_pool_size": None,
             "connections_pool_max_overflow": None,
+            # when storing the first record of an artifact key, how long to keep trying to take the project lock
+            "artifact_project_lock_timeout_seconds": 5,
+            # base interval between attempts to take it (grows exponentially, with jitter)
+            "artifact_project_lock_retry_interval_seconds": 0.05,
             # below is a db-specific configuration
             "mysql": {
                 # comma separated mysql modes (globally) to set on runtime

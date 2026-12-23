@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import concurrent.futures
 import copy
 import datetime
+import sqlite3
 import unittest.mock
 
 import deepdiff
 import pytest
+import sqlalchemy
+import sqlalchemy.exc
+import sqlalchemy.orm
 from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Query
@@ -37,7 +42,9 @@ from mlrun.artifacts.model import ModelArtifact
 from mlrun.artifacts.plots import PlotArtifact, PlotlyArtifact
 from mlrun.common.schemas.artifact import ArtifactCategories
 
+import framework.db.session
 import framework.db.sqldb.models
+import framework.db.sqldb.sql_session
 from framework.db.sqldb.db import SQLDB
 from framework.db.sqldb.models import ArtifactV2
 from framework.tests.unit.db.common_fixtures import TestDatabaseBase
@@ -414,6 +421,199 @@ class TestArtifacts(TestDatabaseBase):
                 assert artifact["spec"]["something"] == "different"
             else:
                 assert artifact["spec"]["something"] == "same"
+
+    @pytest.mark.parametrize("existing_artifact", [False, True])
+    def test_store_artifact_failure_while_tagging_is_rolled_back(
+        self, existing_artifact
+    ):
+        key = "artifact_key"
+        tree = "artifact_tree"
+        artifact_body = self._generate_artifact(key, tree=tree, project=self.project)
+        if existing_artifact:
+            self._db.store_artifact(
+                self._db_session,
+                key,
+                copy.deepcopy(artifact_body),
+                project=self.project,
+                producer_id=tree,
+            )
+
+        original_tag_artifacts = self._db.tag_artifacts
+
+        def tag_and_fail(*args, **kwargs):
+            # fail after the tagging statements were already executed
+            original_tag_artifacts(*args, **kwargs)
+            raise RuntimeError("tagging failed")
+
+        # labels are not part of the uid, so with an existing artifact this takes the update path
+        artifact_body["metadata"]["labels"] = {"changed": "true"}
+        with unittest.mock.patch.object(
+            self._db, "tag_artifacts", side_effect=tag_and_fail
+        ):
+            with pytest.raises(RuntimeError, match="tagging failed"):
+                self._db.store_artifact(
+                    self._db_session,
+                    key,
+                    artifact_body,
+                    project=self.project,
+                    producer_id=tree,
+                    tag="v1",
+                )
+
+        # nothing from the failed store is left behind: not the artifact, its changes, nor any of its tags
+        session = framework.db.session.create_session()
+        try:
+            assert session.query(ArtifactV2).count() == int(existing_artifact)
+            tags = session.query(ArtifactV2.Tag).all()
+            assert [tag.name for tag in tags] == (
+                [mlrun.common.constants.RESERVED_TAG_NAME_LATEST]
+                if existing_artifact
+                else []
+            )
+        finally:
+            framework.db.session.close_session(session)
+        if existing_artifact:
+            artifact = self._db.read_artifact(
+                self._db_session, key, self.project, tag="latest"
+            )
+            assert not artifact["metadata"].get("labels")
+
+    def test_store_artifact_uses_a_single_db_connection(self):
+        engine = framework.db.sqldb.sql_session.get_engine()
+        checked_out_connections = set()
+        max_concurrent_connections = 0
+
+        def on_checkout(dbapi_connection, connection_record, connection_proxy):
+            nonlocal max_concurrent_connections
+            checked_out_connections.add(id(connection_record))
+            max_concurrent_connections = max(
+                max_concurrent_connections, len(checked_out_connections)
+            )
+
+        def on_checkin(dbapi_connection, connection_record):
+            checked_out_connections.discard(id(connection_record))
+
+        key = "artifact_key"
+        tree = "artifact_tree"
+        # a new session, so it does not hold a connection from before the listeners were registered
+        session = framework.db.session.create_session()
+        sqlalchemy.event.listen(engine, "checkout", on_checkout)
+        sqlalchemy.event.listen(engine, "checkin", on_checkin)
+        try:
+            # create with a user tag (which also adds "latest"), then update the same artifact, then a new version
+            for labels, spec in [
+                ({}, "first"),
+                ({"changed": "true"}, "first"),
+                ({}, "second"),
+            ]:
+                artifact_body = self._generate_artifact(
+                    key, tree=tree, project=self.project
+                )
+                artifact_body["spec"]["something"] = spec
+                artifact_body["metadata"]["labels"] = labels
+                self._db.store_artifact(
+                    session,
+                    key,
+                    artifact_body,
+                    project=self.project,
+                    producer_id=tree,
+                    tag="v1",
+                )
+        finally:
+            sqlalchemy.event.remove(engine, "checkout", on_checkout)
+            sqlalchemy.event.remove(engine, "checkin", on_checkin)
+            framework.db.session.close_session(session)
+
+        assert max_concurrent_connections == 1
+
+    def test_concurrent_store_artifact_with_small_connection_pool(self, monkeypatch):
+        # a pool smaller than the number of concurrent stores, where every store needing a second connection
+        # while holding the first one would end up waiting for the pool until it times out
+        dsn = mlrun.config.config.httpdb.dsn
+        small_pool_engine = sqlalchemy.create_engine(
+            dsn, pool_size=2, max_overflow=0, pool_timeout=30
+        )
+        monkeypatch.setitem(
+            framework.db.sqldb.sql_session._engines, dsn, small_pool_engine
+        )
+        monkeypatch.setitem(
+            framework.db.sqldb.sql_session._session_makers,
+            dsn,
+            sqlalchemy.orm.sessionmaker(bind=small_pool_engine),
+        )
+
+        key = "shared-key"
+        projects = [f"project-{i}" for i in range(3)]
+        trees = [f"tree-{i}" for i in range(3)]
+
+        def store(project_and_tree):
+            project, tree = project_and_tree
+            artifact_body = self._generate_artifact(key, tree=tree, project=project)
+            artifact_body["spec"]["something"] = f"{project}-{tree}"
+            session = framework.db.session.create_session()
+            try:
+                self._db.store_artifact(
+                    session, key, artifact_body, project=project, producer_id=tree
+                )
+            finally:
+                framework.db.session.close_session(session)
+
+        jobs = [(project, tree) for project in projects for tree in trees]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as executor:
+            # consuming the results re-raises any failure
+            list(executor.map(store, jobs))
+
+        session = framework.db.session.create_session()
+        try:
+            assert session.query(ArtifactV2).count() == len(jobs)
+            tags = session.query(ArtifactV2.Tag).all()
+            for project in projects:
+                # a single "latest" per key, even though every tree stored the same key
+                latest_tags = [
+                    tag
+                    for tag in tags
+                    if tag.project == project
+                    and tag.name == mlrun.common.constants.RESERVED_TAG_NAME_LATEST
+                ]
+                assert len(latest_tags) == 1
+                # reading by "latest" resolves to a single artifact
+                self._db.read_artifact(session, key, project, tag="latest")
+            for tag in tags:
+                artifact = session.get(ArtifactV2, tag.obj_id)
+                assert artifact.project == tag.project
+                assert artifact.key == tag.obj_name
+        finally:
+            framework.db.session.close_session(session)
+
+    def test_create_artifact_conflict_while_saving_raises_conflict_error(
+        self, monkeypatch
+    ):
+        key = "artifact_key"
+        artifact_body = self._generate_artifact(key, tree="tree", project=self.project)
+        conflict = sqlalchemy.exc.IntegrityError(
+            "INSERT INTO artifacts_v2",
+            {},
+            sqlite3.IntegrityError(
+                "UNIQUE constraint failed: artifacts_v2.uid, artifacts_v2.project, artifacts_v2.key"
+            ),
+        )
+        original_flush = sqlalchemy.orm.Session.flush
+
+        def flush(session, *args, **kwargs):
+            if any(isinstance(obj, ArtifactV2) for obj in session.new):
+                raise conflict
+            return original_flush(session, *args, **kwargs)
+
+        monkeypatch.setattr(sqlalchemy.orm.Session, "flush", flush)
+        with pytest.raises(mlrun.errors.MLRunConflictError):
+            self._db.create_artifact(
+                self._db_session,
+                self.project,
+                artifact_body,
+                key,
+                tag="v1",
+                producer_id="tree",
+            )
 
     def test_list_artifact_tags_with_category(self):
         artifact_1_key, artifact_1_tag = "artifact_key_1", "v1"

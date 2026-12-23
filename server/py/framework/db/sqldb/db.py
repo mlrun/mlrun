@@ -19,7 +19,9 @@ import hashlib
 import inspect
 import pathlib
 import pickle
+import random
 import re
+import time
 import typing
 import urllib.parse
 from copy import deepcopy
@@ -168,12 +170,22 @@ unversioned_tagged_object_uid_prefix = "unversioned-"
 MAX_INT_32 = 2_147_483_647  # For Integer (4-byte)
 MAX_INT_64 = 9_223_372_036_854_775_807  # For BigInteger (8-byte)
 
+# waiting for or holding the artifact write locks for at least this long is logged as a warning
+ARTIFACT_LOCK_SLOW_LOG_SECONDS = 1
+
 conflict_messages = [
     "(sqlite3.IntegrityError) UNIQUE constraint failed",
     "(pymysql.err.IntegrityError) (1062",
     "(pymysql.err.IntegrityError) (1586",
     "(psycopg2.errors.UniqueViolation)",
     "(psycopg.errors.UniqueViolation)",
+]
+
+# the DB rolled the whole transaction back, so running the function again from the start is safe
+deadlock_messages = [
+    "(pymysql.err.OperationalError) (1213",
+    "(psycopg2.errors.DeadlockDetected)",
+    "(psycopg.errors.DeadlockDetected)",
 ]
 
 
@@ -196,7 +208,7 @@ def retry_on_conflict(function):
                 return function(*args, **kwargs)
             except Exception as exc:
                 if mlrun.utils.helpers.are_strings_in_exception_chain_messages(
-                    exc, conflict_messages
+                    exc, conflict_messages + deadlock_messages
                 ):
                     logger.warning(
                         "Got conflict error from DB. Retrying", err=err_to_str(exc)
@@ -857,6 +869,12 @@ class SQLDB(DBInterface):
         if not best_iteration and (iter is None or iter == 0):
             best_iteration = True
 
+        # lock before reading or modifying anything, so that the lookup, the write and the tag handling
+        # below all happen within a single transaction
+        lock_acquired_at = self._lock_artifact_keys(
+            session, project, [key], lock_project_for_new_keys=True
+        )
+
         # try to get an existing artifact with the same calculated uid
         existing_artifact = self._get_existing_artifact(
             session, project, key, uid, producer_id=producer_id, iteration=iter
@@ -887,9 +905,13 @@ class SQLDB(DBInterface):
                     best_iteration,
                     producer_id,
                 )
-                self._upsert(session, [db_artifact])
-                if tag:
-                    self.tag_artifacts(session, tag, [db_artifact], project)
+                self._save_artifact_with_tags(
+                    session,
+                    project,
+                    db_artifact,
+                    [tag] if tag else [],
+                    lock_acquired_at=lock_acquired_at,
+                )
                 return uid
             logger.debug(
                 "A similar artifact exists, but some values have changed - creating a new artifact",
@@ -899,7 +921,7 @@ class SQLDB(DBInterface):
                 producer_id=producer_id,
             )
 
-        return self.create_artifact(
+        return self._create_artifact(
             session,
             project,
             artifact_dict,
@@ -909,6 +931,7 @@ class SQLDB(DBInterface):
             iter,
             producer_id,
             best_iteration,
+            lock_acquired_at=lock_acquired_at,
         )
 
     def create_artifact(
@@ -925,6 +948,35 @@ class SQLDB(DBInterface):
     ):
         if not project:
             raise mlrun.errors.MLRunMissingProjectError()
+        lock_acquired_at = self._lock_artifact_keys(
+            session, project, [key], lock_project_for_new_keys=True
+        )
+        return self._create_artifact(
+            session,
+            project,
+            artifact,
+            key,
+            tag,
+            uid,
+            iteration,
+            producer_id,
+            best_iteration,
+            lock_acquired_at=lock_acquired_at,
+        )
+
+    def _create_artifact(
+        self,
+        session,
+        project,
+        artifact,
+        key,
+        tag="",
+        uid=None,
+        iteration=None,
+        producer_id="",
+        best_iteration=False,
+        lock_acquired_at: float | None = None,
+    ):
         if not uid:
             uid = mlrun.artifacts.base.fill_artifact_object_hash(
                 artifact, iteration, producer_id
@@ -954,26 +1006,231 @@ class SQLDB(DBInterface):
             producer_id,
         )
 
-        self._upsert(session, [db_artifact])
+        tag_names = []
         if tag:
             validate_tag_name(tag, "artifact.metadata.tag")
-            self.tag_artifacts(
-                session,
-                tag,
-                [db_artifact],
-                project,
-            )
+            tag_names.append(tag)
 
         # we want to tag the artifact also as "latest" if it's the first time we store it
         if tag != mlrun.common.constants.RESERVED_TAG_NAME_LATEST:
-            self.tag_artifacts(
-                session,
-                mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
-                [db_artifact],
-                project,
-            )
+            tag_names.append(mlrun.common.constants.RESERVED_TAG_NAME_LATEST)
+
+        self._save_artifact_with_tags(
+            session,
+            project,
+            db_artifact,
+            tag_names,
+            lock_acquired_at=lock_acquired_at,
+        )
 
         return uid
+
+    def _save_artifact_with_tags(
+        self,
+        session: Session,
+        project: str,
+        db_artifact: ArtifactV2,
+        tag_names: list[str],
+        lock_acquired_at: float | None = None,
+    ):
+        """
+        Persist the artifact record together with its tags in a single transaction on the given session,
+        so that a failure at any point leaves neither an artifact without its tags nor a partially moved tag.
+        The caller is expected to hold the locks taken by _lock_artifact_keys.
+
+        :param lock_acquired_at: ``time.monotonic()`` value from when the locks were acquired, used to log how long
+                                 they were held.
+        """
+        try:
+            session.add(db_artifact)
+            session.flush()
+            objects = [db_artifact]
+            for tag_name in tag_names:
+                objects += self.tag_artifacts(
+                    session, tag_name, [db_artifact], project, commit=False
+                )
+            self._commit(session, objects)
+        except sqlalchemy.exc.SQLAlchemyError as sql_err:
+            session.rollback()
+            if any(message in str(sql_err) for message in conflict_messages):
+                raise mlrun.errors.MLRunConflictError(
+                    f"Conflict - at least one of the objects already exists: {db_artifact.get_identifier_string()}"
+                ) from sql_err
+            raise
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            self._log_artifact_lock_hold(
+                project=project,
+                key=db_artifact.key,
+                lock_acquired_at=lock_acquired_at,
+            )
+
+    def _lock_artifact_keys(
+        self,
+        session: Session,
+        project: str,
+        keys: list[str],
+        lock_project_for_new_keys: bool,
+    ) -> float:
+        """
+        Start a fresh transaction and lock the existing artifact records of the given keys until its end, so that
+        concurrent writers of the same key take turns. Tags are kept per (key, producer, iteration), which no DB
+        constraint can enforce, so concurrent writers of the same key could otherwise both retire each other's
+        "latest" tag and each add their own.
+
+        A key that has no record yet has nothing to lock. When ``lock_project_for_new_keys`` is set, the first
+        writer of such a key takes a short project row lock instead (``FOR UPDATE NOWAIT``, so it never queues
+        while holding a pooled connection): on contention the transaction is rolled back, releasing the connection,
+        and retried with a backoff until ``artifact_project_lock_timeout_seconds`` pass, then
+        MLRunServiceUnavailableError is raised (the client retries it). Writers of existing keys never take it.
+        A project without a record (e.g. when the project is managed elsewhere) is not locked.
+
+        :return: ``time.monotonic()`` value from when the locks were acquired.
+        """
+        started_at = time.monotonic()
+        timeout_seconds = config.httpdb.db.artifact_project_lock_timeout_seconds
+        retry_interval_seconds = (
+            config.httpdb.db.artifact_project_lock_retry_interval_seconds
+        )
+        attempts = 0
+        while True:
+            attempts += 1
+            self._begin_artifact_write_transaction(session)
+            path = "existing_key"
+            try:
+                # lock existing records first - before anything of this transaction is written
+                has_existing_records = self._lock_artifact_key_records(
+                    session, project, keys
+                )
+                if not has_existing_records and lock_project_for_new_keys:
+                    path = "new_key"
+                    self._lock_project_record_nowait(session, project)
+                    # records may have been added while the project lock was held by someone else
+                    self._lock_artifact_key_records(session, project, keys)
+            except SQLAlchemyError as sql_err:
+                session.rollback()
+                if not self._is_lock_unavailable_error(sql_err):
+                    raise
+                waited_seconds = time.monotonic() - started_at
+                if waited_seconds >= timeout_seconds:
+                    logger.warning(
+                        "Timed out waiting for the project lock for storing an artifact",
+                        project=project,
+                        keys=keys,
+                        attempts=attempts,
+                        waited_seconds=waited_seconds,
+                    )
+                    raise mlrun.errors.MLRunServiceUnavailableError(
+                        f"Timed out waiting to store an artifact in project {project}, please retry"
+                    ) from sql_err
+                time.sleep(
+                    min(retry_interval_seconds * 2 ** (attempts - 1), 1.0)
+                    * random.uniform(0.5, 1.5)
+                )
+                continue
+            break
+
+        acquired_at = time.monotonic()
+        self._log_artifact_lock_wait(
+            project=project,
+            keys=keys,
+            path=path,
+            attempts=attempts,
+            waited_seconds=acquired_at - started_at,
+        )
+        return acquired_at
+
+    def _begin_artifact_write_transaction(self, session: Session):
+        """
+        End the open transaction, if any, so that the locks are the first statements of a new one. On MySQL the new
+        transaction runs at READ COMMITTED: every read then sees what was committed before it (rather than a
+        snapshot taken before waiting for a lock, as in the default REPEATABLE READ) and locking reads take no gap
+        locks, which would otherwise make writers of unrelated projects deadlock. PostgreSQL already reads this way
+        by default, and SQLite serializes writers.
+        """
+        session.commit()
+        if session.get_bind().dialect.name == mlrun.common.db.dialects.Dialects.MYSQL:
+            session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+
+    def _lock_artifact_key_records(
+        self, session: Session, project: str, keys: list[str]
+    ) -> bool:
+        """
+        :return: Whether any artifact record exists (and was locked) for the given keys.
+        """
+        locked = (
+            self._query(session, ArtifactV2, project=project)
+            .with_entities(ArtifactV2.id)
+            .filter(ArtifactV2.key.in_(keys))
+            .order_by(ArtifactV2.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        return bool(locked)
+
+    def _lock_project_record_nowait(self, session: Session, project: str):
+        # key_share keeps the lock from blocking inserts of rows that merely reference the project
+        # (supported by PostgreSQL; MySQL has no such mode and ignores it)
+        self._query(session, Project, name=project).with_entities(
+            Project.id
+        ).with_for_update(nowait=True, key_share=True).all()
+
+    @staticmethod
+    def _is_lock_unavailable_error(sql_err: SQLAlchemyError) -> bool:
+        orig = getattr(sql_err, "orig", None)
+        args = getattr(orig, "args", None) or ()
+        # MySQL: 3572 - "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set"
+        if args and args[0] == 3572:
+            return True
+        # PostgreSQL: 55P03 - lock_not_available
+        if "55P03" in (
+            getattr(orig, "pgcode", None),
+            getattr(orig, "sqlstate", None),
+        ):
+            return True
+        message = str(sql_err)
+        return (
+            "could not be acquired immediately" in message
+            or "could not obtain lock on row" in message
+        )
+
+    @staticmethod
+    def _log_artifact_lock_wait(
+        project: str, keys: list[str], path: str, attempts: int, waited_seconds: float
+    ):
+        log = (
+            logger.warning
+            if waited_seconds >= ARTIFACT_LOCK_SLOW_LOG_SECONDS
+            else logger.debug
+        )
+        log(
+            "Acquired artifact write lock",
+            project=project,
+            keys=keys,
+            path=path,
+            attempts=attempts,
+            waited_seconds=waited_seconds,
+        )
+
+    @staticmethod
+    def _log_artifact_lock_hold(project: str, key: str, lock_acquired_at: float | None):
+        if lock_acquired_at is None:
+            return
+        held_seconds = time.monotonic() - lock_acquired_at
+        log = (
+            logger.warning
+            if held_seconds >= ARTIFACT_LOCK_SLOW_LOG_SECONDS
+            else logger.debug
+        )
+        log(
+            "Released artifact write lock",
+            project=project,
+            key=key,
+            held_seconds=held_seconds,
+        )
 
     def _get_parent_artifact_id(self, session, parent_uri: str) -> int:
         if parent_uri:
@@ -1402,6 +1659,13 @@ class SQLDB(DBInterface):
         tag: str,
         identifiers: list[mlrun.common.schemas.ArtifactIdentifier],
     ):
+        self._lock_artifact_keys(
+            session,
+            project,
+            [identifier.key for identifier in identifiers],
+            lock_project_for_new_keys=False,
+        )
+
         # query all artifacts which match the identifiers
         artifacts = []
         for identifier in identifiers:
@@ -1428,6 +1692,13 @@ class SQLDB(DBInterface):
         tag: str,
         identifiers: list[mlrun.common.schemas.ArtifactIdentifier],
     ):
+        self._lock_artifact_keys(
+            session,
+            project,
+            [identifier.key for identifier in identifiers],
+            lock_project_for_new_keys=False,
+        )
+
         # query all artifacts which match the identifiers
         artifacts = []
         for identifier in identifiers:
@@ -1461,14 +1732,30 @@ class SQLDB(DBInterface):
         tag_name: str,
         artifacts: list[ArtifactV2],
         project: str,
-    ):
-        def delete_previous_tags_and_get_existing(_session, _artifact):
+        commit: bool = True,
+    ) -> list:
+        """
+        Tag the given artifacts, retiring the same tag from artifacts of other producers with the same key.
+        Everything happens on the given session and the changes are committed once at the end, so a failure leaves
+        the previous tags untouched. The caller is expected to hold the locks taken by _lock_artifact_keys.
+
+        :param session: Active SQLAlchemy DB session.
+        :param tag_name: The tag to set.
+        :param artifacts: The artifacts to tag, already added to the session.
+        :param project: The project of the artifacts.
+        :param commit: Whether to commit the transaction. When False, the caller is responsible for committing
+                       the returned tag objects (and for rolling back on failure).
+
+        :return: The tag objects that were created or updated.
+        """
+
+        def delete_previous_tags_and_get_existing(_artifact):
             # we want to get the artifacts that we need to remove its previous latest (or its specific) tag
             # when we have different producers trying to create the same exact tag.
             # we want the latest one, to remove the tag from previous artifacts with the same key
-            query = (
+            old_tags = (
                 self._query(
-                    _session,
+                    session,
                     _artifact.Tag,
                     name=tag_name,
                     project=project,
@@ -1480,24 +1767,25 @@ class SQLDB(DBInterface):
                 .filter(
                     ArtifactV2.producer_id != _artifact.producer_id,
                 )
+                .populate_existing()
+                .all()
             )
 
             # delete the tags
-            for old_tag in query:
+            for old_tag in old_tags:
                 logger.debug(
                     "Deleting old tag",
                     old_tag=old_tag,
                     **log_kwargs,
                 )
-                _session.delete(old_tag)
-            _session.commit()
+                session.delete(old_tag)
 
             # search for an existing tag with the same name, and points to artifacts with the same key, producer id,
             # and iteration. this means that the same producer created this artifact,
             # and we can update the existing tag
             tag_query = (
                 self._query(
-                    _session,
+                    session,
                     _artifact.Tag,
                     name=tag_name,
                     project=project,
@@ -1510,6 +1798,7 @@ class SQLDB(DBInterface):
                     ArtifactV2.producer_id == _artifact.producer_id,
                     ArtifactV2.iteration == _artifact.iteration,
                 )
+                .populate_existing()
             )
             return tag_query.one_or_none()
 
@@ -1521,56 +1810,31 @@ class SQLDB(DBInterface):
                 artifacts=artifacts,
                 **log_kwargs,
             )
-            return
+            return []
 
-        logger.debug(
-            "Locking artifacts in db before tagging artifacts",
-            artifacts_keys=artifacts_keys,
-            **log_kwargs,
-        )
+        try:
+            objects = []
+            for artifact in artifacts:
+                tag = delete_previous_tags_and_get_existing(artifact)
+                if not tag:
+                    # create the new tag
+                    tag = artifact.Tag(
+                        project=project,
+                        name=tag_name,
+                        obj_name=artifact.key,
+                    )
+                tag.obj_id = artifact.id
+                objects.append(tag)
+                session.add(tag)
 
-        # to avoid multiple runs trying to tag the same artifacts simultaneously,
-        # lock the artifacts with the same keys for the entire transaction (using with_for_update).
-        self._query(
-            session,
-            ArtifactV2,
-            project=project,
-        ).with_entities(ArtifactV2.id).filter(
-            ArtifactV2.key.in_(artifacts_keys),
-        ).order_by(ArtifactV2.id.asc()).populate_existing().with_for_update().all()
+            if commit:
+                # commit the changes, unlocking the flow for other processes
+                self._commit(session, objects)
+        except Exception:
+            session.rollback()
+            raise
 
-        logger.debug(
-            "Acquired artifacts db lock",
-            artifacts_keys=artifacts_keys,
-            **log_kwargs,
-        )
-
-        objects = []
-        for artifact in artifacts:
-            # to make sure we can list tags that were created during this session in parallel by different processes,
-            # we need to use a new session. if there is an existing tag, we'll definitely get it, so we can update it
-            # instead of creating a new tag.
-            tag = framework.db.session.run_function_with_new_db_session(
-                delete_previous_tags_and_get_existing, artifact
-            )
-            if not tag:
-                # create the new tag
-                tag = artifact.Tag(
-                    project=project,
-                    name=tag_name,
-                    obj_name=artifact.key,
-                )
-            tag.obj_id = artifact.id
-            objects.append(tag)
-            session.add(tag)
-
-        # commit the changes, unlocking the flow for other processes
-        self._commit(session, objects)
-        logger.debug(
-            "Released artifacts db lock after tagging artifacts",
-            artifacts_keys=artifacts_keys,
-            **log_kwargs,
-        )
+        return objects
 
     def _delete_project_artifacts(self, session: Session, project: str):
         logger.debug("Removing project artifacts from db", project=project)

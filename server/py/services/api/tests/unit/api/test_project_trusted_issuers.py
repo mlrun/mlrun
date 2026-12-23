@@ -87,6 +87,10 @@ def test_store_trusted_issuer(
         "",
         mlrun.common.schemas.AuthorizationAction.store,
     )
+    assert (
+        query_resource_permissions_mock.await_args.kwargs["resource_namespace"]
+        == mlrun.common.schemas.AuthorizationResourceNamespace.common
+    )
     store_call.assert_called_once()
 
 
@@ -112,7 +116,8 @@ def test_get_trusted_issuer_full_access_by_permission(
     query_project_permissions_mock.assert_awaited_once()
     assert query_resource_permissions_mock.await_args.args[2] == ""
     assert query_resource_permissions_mock.await_args.kwargs == {
-        "raise_on_forbidden": False
+        "raise_on_forbidden": False,
+        "resource_namespace": mlrun.common.schemas.AuthorizationResourceNamespace.common,
     }
 
 
@@ -275,5 +280,6 @@ def test_list_trusted_issuers_full_access_by_permission(
     list_call.assert_called_once_with(PROJECT, full_access=has_full_access)
     query_project_permissions_mock.assert_awaited_once()
     assert query_resource_permissions_mock.await_args.kwargs == {
-        "raise_on_forbidden": False
+        "raise_on_forbidden": False,
+        "resource_namespace": mlrun.common.schemas.AuthorizationResourceNamespace.common,
     }

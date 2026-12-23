@@ -36,6 +36,7 @@ class AuthorizationAction(mlrun.common.types.StrEnum):
 class AuthorizationResourceNamespace(mlrun.common.types.StrEnum):
     mlrun = "mlrun"
     mgmt = "mgmt"
+    common = "common"
 
 
 class AuthorizationResourceTypes(mlrun.common.types.StrEnum):

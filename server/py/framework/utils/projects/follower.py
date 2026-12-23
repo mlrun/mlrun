@@ -437,6 +437,10 @@ class Member(
         stored_project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo,
     ) -> tuple[mlrun.common.schemas.Project | None, bool]:
+        if not project.spec.owner:
+            # Orca requires the owner on an update, so a project without one keeps the stored owner
+            project = project.model_copy(deep=True)
+            project.spec.owner = stored_project.spec.owner
         # Orca owns only the common fields, so it's updated only when they changed. The
         # MLRun-only fields are stored locally either way.
         saved_fields = mlrun.utils.orca_projects.changed_orca_fields(

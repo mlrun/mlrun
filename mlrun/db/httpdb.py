@@ -3515,6 +3515,12 @@ class HTTPRunDB(RunDBInterface):
             baseline = self.get_project(name)
         except mlrun.errors.MLRunNotFoundError:
             baseline = None
+        if baseline is not None and not (project.get("spec") or {}).get("owner"):
+            # Orca requires the owner on an update, so a project without one keeps the stored owner
+            project = {
+                **project,
+                "spec": {**(project.get("spec") or {}), "owner": baseline.spec.owner},
+            }
         project_like = mlrun.db.orca.as_project_like(project)
         saved_fields = mlrun.utils.orca_projects.changed_orca_fields(
             project_like, baseline

@@ -49,6 +49,7 @@ import mlrun.runtime_configuration_context
 import mlrun.runtimes.nuclio.api_gateway
 import mlrun.runtimes.nuclio.function
 import mlrun.utils
+import mlrun.utils.orca_projects
 from mlrun.alerts.alert import AlertConfig
 from mlrun.common.schemas.hub import HubSourceType
 from mlrun.errors import MLRunInvalidArgumentError, err_to_str
@@ -3496,28 +3497,74 @@ class HTTPRunDB(RunDBInterface):
         name: str,
         project: Union[dict, mlrun.projects.MlrunProject, mlrun.common.schemas.Project],
     ) -> mlrun.projects.MlrunProject:
-        """Store a project in the DB. This operation will overwrite existing project of the same name if exists."""
-        projects_client = self._resolve_projects_client()
-        if projects_client is not None:
-            return projects_client.update_project(
-                name, project, wait_for_completion=True
-            )
+        """Store a project in the DB. This operation will overwrite existing project of the same name if exists.
 
-        path = f"projects/{name}"
-        error_message = f"Failed storing project {name}"
-        if isinstance(project, mlrun.common.schemas.Project):
-            project = project.dict()
-        elif isinstance(project, mlrun.projects.MlrunProject):
-            project = project.to_dict()
-        response = self.api_call(
-            "PUT",
-            path,
-            error_message,
-            body=dict_to_json(project),
+        When Orca manages projects, Orca is updated (and waited for) only if the fields it owns
+        changed compared with the project stored in MLRun. MLRun then stores only the MLRun-only
+        fields (params, source, node selector, ...), and doesn't update Orca again.
+
+        :raises mlrun.errors.MLRunProjectPartialSaveError: Orca was updated but storing the project
+            in MLRun failed. The error carries the project's new ``op_id``.
+        """
+        projects_client = self._resolve_projects_client()
+        project = self._project_as_dict(project)
+        if projects_client is None:
+            return self._store_project_in_api(name, project)
+
+        try:
+            baseline = self.get_project(name)
+        except mlrun.errors.MLRunNotFoundError:
+            baseline = None
+        if baseline is not None and not (project.get("spec") or {}).get("owner"):
+            # Orca requires the owner on an update, so a project without one keeps the stored owner
+            project = {
+                **project,
+                "spec": {**(project.get("spec") or {}), "owner": baseline.spec.owner},
+            }
+        project_like = mlrun.db.orca.as_project_like(project)
+        saved_fields = mlrun.utils.orca_projects.changed_orca_fields(
+            project_like, baseline
         )
-        if response.status_code == http.HTTPStatus.ACCEPTED:
-            return self._wait_for_project_to_reach_terminal_state(name)
-        return mlrun.projects.MlrunProject.from_dict(response.json())
+        orca_project = None
+        if saved_fields:
+            orca_project = projects_client.update_project(
+                name,
+                project,
+                wait_for_completion=True,
+                cleared_fields=mlrun.utils.orca_projects.cleared_orca_fields(
+                    project_like, baseline
+                ),
+            )
+            # A server without mlrun-fields-only forwards the update again, so it needs the new
+            # CAS token
+            project = {
+                **project,
+                "status": {
+                    **(project.get("status") or {}),
+                    "op_id": orca_project.status.op_id,
+                },
+            }
+
+        try:
+            stored = self._store_project_in_api(name, project, mlrun_fields_only=True)
+        except Exception as exc:
+            if orca_project is None:
+                raise
+            raise mlrun.errors.MLRunProjectPartialSaveError(
+                project_name=name,
+                saved_fields=saved_fields,
+                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                    project.get("spec") or {},
+                    baseline.to_dict()["spec"] if baseline else None,
+                ),
+                cause=exc,
+                op_id=orca_project.status.op_id,
+                state=orca_project.status.state,
+            ) from exc
+
+        if orca_project is not None:
+            self._apply_orca_result(stored, orca_project, baseline)
+        return stored
 
     def patch_project(
         self,
@@ -3529,27 +3576,57 @@ class HTTPRunDB(RunDBInterface):
     ) -> mlrun.projects.MlrunProject:
         """Patch an existing project object.
 
+        When Orca manages projects, the fields Orca owns are patched in Orca, and the rest are
+        patched in MLRun.
+
         :param name: Name of project to patch.
         :param project: The actual changes to the project object.
         :param patch_mode: The strategy for merging the changes with the existing object. Can be either ``replace``
             or ``additive``.
+        :raises mlrun.errors.MLRunProjectPartialSaveError: Orca was patched but patching the project
+            in MLRun failed.
         """
         projects_client = self._resolve_projects_client()
-        if projects_client is not None:
-            return projects_client.patch_project(
-                name,
-                project,
-                patch_mode=mlrun.common.schemas.PatchMode(patch_mode),
-                wait_for_completion=True,
-            )
+        if projects_client is None:
+            return self._patch_project_in_api(name, project, patch_mode)
 
-        path = f"projects/{name}"
-        headers = {mlrun.common.schemas.HeaderNames.patch_mode: patch_mode}
-        error_message = f"Failed patching project {name}"
-        response = self.api_call(
-            "PATCH", path, error_message, body=dict_to_json(project), headers=headers
+        orca_patch, mlrun_patch = mlrun.utils.orca_projects.split_patch(project)
+        if not orca_patch:
+            return self._patch_project_in_api(name, mlrun_patch, patch_mode)
+
+        try:
+            baseline = self.get_project(name)
+        except mlrun.errors.MLRunNotFoundError:
+            baseline = None
+        orca_project = projects_client.patch_project(
+            name,
+            orca_patch,
+            patch_mode=mlrun.common.schemas.PatchMode(patch_mode),
+            wait_for_completion=True,
         )
-        return mlrun.projects.MlrunProject.from_dict(response.json())
+        if not mlrun_patch:
+            # Orca's project has none of the MLRun-only fields
+            patched = self.get_project(name)
+        else:
+            try:
+                patched = self._patch_project_in_api(name, mlrun_patch, patch_mode)
+            except Exception as exc:
+                raise mlrun.errors.MLRunProjectPartialSaveError(
+                    project_name=name,
+                    saved_fields=sorted(
+                        field for section in orca_patch.values() for field in section
+                    ),
+                    not_saved_fields=sorted(
+                        field
+                        for section, value in mlrun_patch.items()
+                        for field in (value if isinstance(value, dict) else [section])
+                    ),
+                    cause=exc,
+                    op_id=orca_project.status.op_id,
+                    state=orca_project.status.state,
+                ) from exc
+        self._apply_orca_result(patched, orca_project, baseline)
+        return patched
 
     def create_project(
         self,
@@ -3577,6 +3654,64 @@ class HTTPRunDB(RunDBInterface):
         if response.status_code == http.HTTPStatus.ACCEPTED:
             return self._wait_for_project_to_reach_terminal_state(project_name)
         return mlrun.projects.MlrunProject.from_dict(response.json())
+
+    @staticmethod
+    def _apply_orca_result(
+        project: mlrun.projects.MlrunProject,
+        orca_project: mlrun.projects.MlrunProject,
+        baseline: mlrun.projects.MlrunProject | None,
+    ) -> None:
+        # A different op_id means MLRun applied this or a newer Orca update, so it is kept.
+        # Otherwise MLRun's row is behind this update (e.g. Orca's fan-out to MLRun failed).
+        baseline_op_id = baseline.status.op_id if baseline else None
+        if project.status.op_id != baseline_op_id:
+            return
+        for field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS:
+            setattr(project.metadata, field, getattr(orca_project.metadata, field))
+        for field in mlrun.utils.orca_projects.ORCA_SPEC_FIELDS:
+            setattr(project.spec, field, getattr(orca_project.spec, field))
+        project.status.op_id = orca_project.status.op_id
+        project.status.state = orca_project.status.state
+
+    def _store_project_in_api(
+        self, name: str, project: dict, mlrun_fields_only: bool = False
+    ) -> mlrun.projects.MlrunProject:
+        path = f"projects/{name}"
+        error_message = f"Failed storing project {name}"
+        response = self.api_call(
+            "PUT",
+            path,
+            error_message,
+            params={"mlrun-fields-only": True} if mlrun_fields_only else None,
+            body=dict_to_json(project),
+        )
+        if response.status_code == http.HTTPStatus.ACCEPTED:
+            return self._wait_for_project_to_reach_terminal_state(name)
+        return mlrun.projects.MlrunProject.from_dict(response.json())
+
+    def _patch_project_in_api(
+        self,
+        name: str,
+        project: dict,
+        patch_mode: Union[str, mlrun.common.schemas.PatchMode],
+    ) -> mlrun.projects.MlrunProject:
+        path = f"projects/{name}"
+        headers = {mlrun.common.schemas.HeaderNames.patch_mode: patch_mode}
+        error_message = f"Failed patching project {name}"
+        response = self.api_call(
+            "PATCH", path, error_message, body=dict_to_json(project), headers=headers
+        )
+        return mlrun.projects.MlrunProject.from_dict(response.json())
+
+    @staticmethod
+    def _project_as_dict(
+        project: Union[dict, mlrun.projects.MlrunProject, mlrun.common.schemas.Project],
+    ) -> dict:
+        if isinstance(project, mlrun.common.schemas.Project):
+            return project.dict()
+        if isinstance(project, mlrun.projects.MlrunProject):
+            return project.to_dict()
+        return project
 
     def _resolve_projects_client(self) -> mlrun.db.orca.OrcaProjectsClient | None:
         """Resolve the client project CUD should delegate to instead of this API, or ``None`` to

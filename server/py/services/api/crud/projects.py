@@ -1435,6 +1435,51 @@ class Projects(
         finally:
             framework.db.session.close_session(session)
 
+    def store_project_mlrun_fields(
+        self,
+        name: str,
+        project: mlrun.common.schemas.Project,
+    ) -> None:
+        """
+        Store the MLRun-only fields of ``project`` locally, for when Orca is the leader. The fields
+        Orca owns (labels, annotations, owner, description, desired state) and the status always
+        come from the stored row. The MLRun-only fields are replaced as a whole, so a key removed
+        from e.g. ``params`` is removed.
+
+        Takes the same row lock as :meth:`update_project_follower`, so a concurrent update from
+        Orca can't be overwritten with stale common fields. Concurrent writes of the MLRun-only
+        fields are still last-write-wins. ``status.updated_at`` isn't stamped, since it tracks
+        what MLRun applied from Orca.
+
+        :raises mlrun.errors.MLRunPreconditionFailedError: The project isn't online or archived.
+        """
+        session = framework.db.session.create_session()
+        try:
+            existing = self.get_follower_project_snapshot(
+                session, name, for_update=True
+            )
+            if existing is None:
+                raise mlrun.errors.MLRunNotFoundError(f"Project {name} not found")
+            if existing.status.state not in (
+                mlrun.common.schemas.ProjectState.online,
+                mlrun.common.schemas.ProjectState.archived,
+            ):
+                raise mlrun.errors.MLRunPreconditionFailedError(
+                    f"Project {name} is {existing.status.state}, its MLRun settings can only be "
+                    "stored while it is online or archived"
+                )
+            stored = self.get_project(session, name)
+            updated = project.model_copy(deep=True)
+            updated.metadata.labels = stored.metadata.labels
+            updated.metadata.annotations = stored.metadata.annotations
+            updated.spec.owner = stored.spec.owner
+            updated.spec.description = stored.spec.description
+            updated.spec.desired_state = stored.spec.desired_state
+            updated.status = stored.status
+            self.store_project(session, name, updated)
+        finally:
+            framework.db.session.close_session(session)
+
     def get_follower_project_snapshot(
         self,
         session: sqlalchemy.orm.Session,

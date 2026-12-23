@@ -27,6 +27,7 @@ import mlrun.config
 import mlrun.errors
 import mlrun.utils
 import mlrun.utils.helpers
+import mlrun.utils.orca_projects
 import mlrun.utils.regex
 import mlrun.utils.singleton
 from mlrun.errors import err_to_str
@@ -166,6 +167,7 @@ class Member(
         project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo = mlrun.common.schemas.AuthInfo(),
         wait_for_completion: bool = True,
+        mlrun_fields_only: bool = False,
     ) -> tuple[mlrun.common.schemas.Project | None, bool]:
         self._validate_project(project)
         if framework.utils.helpers.is_request_from_leader(
@@ -174,8 +176,29 @@ class Member(
             services.api.crud.Projects().store_project(db_session, name, project)
             return project, False
         elif self._leader_name == "orca":
-            # The local DB can't tell create from update here - MLRun's own prepare-create already
-            # wrote the project locally while Orca may still hold it creating - so Orca decides.
+            if mlrun_fields_only:
+                # The caller already updated the fields Orca owns in Orca
+                services.api.crud.Projects().store_project_mlrun_fields(name, project)
+                return framework.db.session.run_function_with_new_db_session(
+                    self.get_project, name, auth_info
+                ), False
+            try:
+                stored_project = self.get_project(db_session, name, auth_info)
+            except mlrun.errors.MLRunNotFoundError:
+                stored_project = None
+            if (
+                stored_project is not None
+                and stored_project.status.state
+                != mlrun.common.schemas.ProjectState.creating
+            ):
+                return self._store_project_with_orca_leader(
+                    name=name,
+                    project=project,
+                    stored_project=stored_project,
+                    auth_info=auth_info,
+                )
+            # MLRun's own prepare-create may have written the project locally while Orca still
+            # holds it creating, so the local DB can't tell create from update - Orca decides.
             is_running_in_background = self._leader_client.store_project(
                 session=auth_info.session,
                 name=name,
@@ -223,12 +246,19 @@ class Member(
             strategy = patch_mode.to_mergedeep_strategy()
             current_project_dict = current_project.dict(exclude_unset=True)
             mergedeep.merge(current_project_dict, project, strategy=strategy)
+            if self._leader_name == "orca":
+                _apply_cleared_orca_fields(current_project_dict, project, patch_mode)
             patched_project = mlrun.common.schemas.Project(**current_project_dict)
             if self._leader_name == "orca":
-                # a patch only ever updates - it must not (re-)create a project Orca holds creating
+                # A patch only ever updates - it must not (re-)create a project Orca holds
+                # creating. The merge above isn't under the row lock, so concurrent MLRun-only
+                # writes are last-write-wins.
                 self._validate_project(patched_project)
-                return self._update_project_in_leader(
-                    name=name, project=patched_project, auth_info=auth_info
+                return self._store_project_with_orca_leader(
+                    name=name,
+                    project=patched_project,
+                    stored_project=current_project,
+                    auth_info=auth_info,
                 )
             return self.store_project(
                 db_session,
@@ -396,6 +426,47 @@ class Member(
         auth_info: mlrun.common.schemas.AuthInfo,
     ) -> tuple[mlrun.common.schemas.Project | None, bool]:
         self._leader_client.update_project(auth_info.session, name, project, auth_info)
+        return framework.db.session.run_function_with_new_db_session(
+            self.get_project, name, auth_info
+        ), False
+
+    def _store_project_with_orca_leader(
+        self,
+        name: str,
+        project: mlrun.common.schemas.Project,
+        stored_project: mlrun.common.schemas.Project,
+        auth_info: mlrun.common.schemas.AuthInfo,
+    ) -> tuple[mlrun.common.schemas.Project | None, bool]:
+        if not project.spec.owner:
+            # Orca requires the owner on an update, so a project without one keeps the stored owner
+            project = project.model_copy(deep=True)
+            project.spec.owner = stored_project.spec.owner
+        # Orca owns only the common fields, so it's updated only when they changed. The
+        # MLRun-only fields are stored locally either way.
+        saved_fields = mlrun.utils.orca_projects.changed_orca_fields(
+            project, stored_project
+        )
+        if saved_fields:
+            self._leader_client.update_project(
+                auth_info.session,
+                name,
+                project,
+                auth_info,
+                cleared_fields=_cleared_orca_fields(project, stored_project),
+            )
+        try:
+            services.api.crud.Projects().store_project_mlrun_fields(name, project)
+        except Exception as exc:
+            if not saved_fields:
+                raise
+            raise mlrun.errors.MLRunProjectPartialSaveError(
+                project_name=name,
+                saved_fields=saved_fields,
+                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                    project.dict()["spec"], stored_project.dict()["spec"]
+                ),
+                cause=exc,
+            ) from exc
         return framework.db.session.run_function_with_new_db_session(
             self.get_project, name, auth_info
         ), False
@@ -582,3 +653,38 @@ class Member(
             if latest_updated_at < epoch:
                 latest_updated_at = epoch
             self._synced_until_datetime = latest_updated_at
+
+
+def _cleared_orca_fields(
+    project: mlrun.common.schemas.Project, stored_project: mlrun.common.schemas.Project
+) -> list[str]:
+    # A field the request left out isn't cleared, even though the schema defaults it to empty
+    return [
+        field
+        for field in mlrun.utils.orca_projects.cleared_orca_fields(
+            project, stored_project
+        )
+        if field
+        in (
+            project.metadata
+            if field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS
+            else project.spec
+        ).model_fields_set
+    ]
+
+
+def _apply_cleared_orca_fields(
+    patched_project: dict,
+    patch: dict,
+    patch_mode: mlrun.common.schemas.PatchMode,
+) -> None:
+    # Merging an empty map changes nothing, so an explicit {} (or a None) for labels or
+    # annotations that replaces clears them. A key the patch leaves out keeps its value.
+    if patch_mode != mlrun.common.schemas.PatchMode.replace:
+        return
+    metadata = patch.get("metadata")
+    if not isinstance(metadata, dict):
+        return
+    for field in mlrun.utils.orca_projects.ORCA_METADATA_FIELDS:
+        if field in metadata and not metadata[field]:
+            patched_project.setdefault("metadata", {})[field] = {}

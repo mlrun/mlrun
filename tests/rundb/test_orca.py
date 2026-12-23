@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
+import json
 import unittest.mock
 import uuid
 
@@ -284,6 +286,84 @@ class TestOrcaProjectsClient:
         assert sent["annotations"] == {"note": "x"}
         assert sent["prevOpId"] == op_id
         assert sent["desiredState"] == "online"
+
+    @pytest.mark.parametrize(
+        "patch_body, expected_sent",
+        [
+            # explicit empty values clear
+            (
+                {
+                    "metadata": {"labels": {}, "annotations": {}},
+                    "spec": {"description": ""},
+                },
+                {"labels": {}, "annotations": {}, "description": ""},
+            ),
+            # omitted fields keep Orca's values
+            (
+                {"spec": {"owner": "jsmith"}},
+                {
+                    "labels": {"team": "ds"},
+                    "annotations": {"note": "x"},
+                    "description": "old desc",
+                },
+            ),
+        ],
+        ids=["clear", "omitted"],
+    )
+    def test_patch_project_clears_only_explicit_empty_fields(
+        self, requests_mock, orca_client, patch_body, expected_sent
+    ):
+        op_id = str(uuid.uuid4())
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p6",
+            json={
+                "metadata": {
+                    "name": "p6",
+                    "labels": {"team": "ds"},
+                    "annotations": {"note": "x"},
+                },
+                "spec": {"owner": "jsmith", "description": "old desc"},
+                "status": {"state": "online", "opId": op_id, "updatedAt": None},
+            },
+        )
+        requests_mock.patch(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p6",
+            json={"status": {"opId": op_id}},
+            status_code=202,
+        )
+        requests_mock.get(
+            f"{ORCA_API_URL}/api/v1/trackable-actions/executions",
+            json={"items": [{"status": {"state": "succeeded"}}]},
+        )
+
+        orca_client.patch_project("p6", patch_body)
+
+        (patch_request,) = [
+            r for r in requests_mock.request_history if r.method == "PATCH"
+        ]
+        sent = patch_request.json()
+        assert {key: sent.get(key) for key in expected_sent} == expected_sent
+
+    def test_update_project_sends_cleared_fields_as_empty(
+        self, requests_mock, orca_client
+    ):
+        op_id = str(uuid.uuid4())
+        requests_mock.put(
+            f"{ORCA_API_URL}/api/v1/projects/projects/p1",
+            json=_project_wire_body("p1", op_id, "online"),
+            status_code=200,
+        )
+        project = _mlrun_project("p1", owner="jsmith")
+        project.status.op_id = op_id
+
+        orca_client.update_project(
+            "p1", project, cleared_fields=["description", "labels"]
+        )
+
+        sent = requests_mock.request_history[-1].json()
+        assert sent["description"] == ""
+        assert sent["labels"] == {}
+        assert "annotations" not in sent
 
     def test_update_project_archives_from_mlrun_project_dict(
         self, requests_mock, orca_client
@@ -638,7 +718,6 @@ class TestHTTPRunDBOrcaGate:
         "method_name,args,orca_method_name,orca_args",
         [
             ("create_project", (), "create_project", ()),
-            ("store_project", ("gated",), "update_project", ("gated",)),
             ("delete_project", ("gated",), "delete_project", ("gated",)),
         ],
     )
@@ -682,7 +761,12 @@ class TestHTTPRunDBOrcaGate:
         fake_client = unittest.mock.Mock()
         db._projects_client = fake_client
 
-        db.patch_project("gated", {"spec": {"description": "d"}}, patch_mode="additive")
+        with unittest.mock.patch.object(
+            db, "get_project", return_value=_mlrun_project("gated")
+        ):
+            db.patch_project(
+                "gated", {"spec": {"description": "d"}}, patch_mode="additive"
+            )
 
         fake_client.patch_project.assert_called_once()
         assert (
@@ -703,3 +787,346 @@ class TestHTTPRunDBOrcaGate:
             ).to_dict()
             db.get_project("gated")
             assert mock_api_call.called
+
+
+def _stored_project_dict(
+    op_id: str, labels: dict | None = None, params: dict | None = None
+) -> dict:
+    return mlrun.projects.MlrunProject.from_dict(
+        {
+            "metadata": {"name": "p1", "labels": labels or {"team": "ds"}},
+            "spec": {"owner": "jsmith", "description": "desc", "params": params},
+            "status": {"state": "online", "op_id": op_id},
+        }
+    ).to_dict()
+
+
+class TestHTTPRunDBOrcaProjectUpdate:
+    """With Orca as the leader, store_project/patch_project send only common-field changes to
+    Orca and always store the MLRun-only fields through the MLRun API.
+    """
+
+    @pytest.fixture
+    def db(self) -> mlrun.db.httpdb.HTTPRunDB:
+        mlrun.mlconf.httpdb.authentication.mode = "orca"
+        mlrun.mlconf.orca_api_url = ORCA_API_URL
+        mlrun.mlconf.httpdb.projects.leader = "orca"
+        db = mlrun.db.httpdb.HTTPRunDB("https://fake-mlrun-url")
+        db._projects_client = unittest.mock.Mock()
+        return db
+
+    @staticmethod
+    def _mock_api(
+        db, stored: dict | None, put_response: dict | Exception | None = None
+    ):
+        """Serve ``stored`` on GET and echo the PUT/PATCH body (or ``put_response``)."""
+
+        def api_call(method, path, error_message, body=None, **kwargs):
+            response = unittest.mock.Mock(status_code=200)
+            if method == "GET":
+                if stored is None:
+                    raise mlrun.errors.MLRunNotFoundError("not found")
+                response.json.return_value = stored
+            elif isinstance(put_response, Exception):
+                raise put_response
+            else:
+                response.json.return_value = put_response or json.loads(body)
+            return response
+
+        return unittest.mock.patch.object(db, "api_call", side_effect=api_call)
+
+    @staticmethod
+    def _calls(mock_api_call, method: str) -> list:
+        return [c for c in mock_api_call.call_args_list if c.args[0] == method]
+
+    def test_store_mlrun_fields_only_skips_orca(self, db):
+        project = _stored_project_dict("op-a", params={"lr": "0.1"})
+        with self._mock_api(db, _stored_project_dict("op-a")) as mock_api_call:
+            stored = db.store_project("p1", project)
+
+        db._projects_client.update_project.assert_not_called()
+        (put,) = self._calls(mock_api_call, "PUT")
+        assert put.kwargs["params"] == {"mlrun-fields-only": True}
+        assert json.loads(put.kwargs["body"])["spec"]["params"] == {"lr": "0.1"}
+        assert stored.spec.params == {"lr": "0.1"}
+
+    def test_store_stale_object_with_unchanged_common_fields_saves_locally(self, db):
+        # The object's op_id is older than the stored one, but no common field changed
+        project = _stored_project_dict("op-old", params={"lr": "0.1"})
+        with self._mock_api(
+            db,
+            _stored_project_dict("op-new"),
+            put_response=_stored_project_dict("op-new"),
+        ) as mock_api_call:
+            stored = db.store_project("p1", project)
+
+        db._projects_client.update_project.assert_not_called()
+        assert len(self._calls(mock_api_call, "PUT")) == 1
+        assert stored.status.op_id == "op-new"
+
+    def test_store_without_owner_keeps_stored_owner(self, db):
+        # e.g. load_project of a project.yaml without spec.owner into an existing project
+        project = _stored_project_dict("op-a")
+        project["spec"]["owner"] = None
+        project["spec"]["description"] = "from git"
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, _stored_project_dict("op-a")):
+            db.store_project("p1", project)
+
+        sent = db._projects_client.update_project.call_args.args[1]
+        assert sent["spec"]["owner"] == "jsmith"
+        assert sent["spec"]["description"] == "from git"
+
+    def test_store_common_field_change_uses_object_op_id_as_cas(self, db):
+        project = _stored_project_dict("op-a", labels={"team": "ml"})
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, _stored_project_dict("op-z")) as mock_api_call:
+            db.store_project("p1", project)
+
+        sent = db._projects_client.update_project.call_args.args[1]
+        assert sent["status"]["op_id"] == "op-a"
+        (put,) = self._calls(mock_api_call, "PUT")
+        # the server must not update Orca again
+        assert put.kwargs["params"] == {"mlrun-fields-only": True}
+        # a server without mlrun-fields-only forwards it again, so it needs Orca's new CAS token
+        assert json.loads(put.kwargs["body"])["status"]["op_id"] == "op-b"
+
+    @pytest.mark.parametrize(
+        "project_overrides, expected_cleared",
+        [
+            ({"spec": {"description": ""}}, ["description"]),
+            ({"metadata": {"labels": {}}}, ["labels"]),
+            ({"metadata": {"annotations": {}}}, ["annotations"]),
+            # a changed non-empty value is a regular update
+            ({"metadata": {"labels": {"team": "ml"}}}, []),
+        ],
+        ids=["description", "labels", "annotations", "non-empty-change"],
+    )
+    def test_store_clears_common_fields_in_orca(
+        self, db, project_overrides, expected_cleared
+    ):
+        stored = _stored_project_dict("op-a")
+        stored["metadata"]["annotations"] = {"note": "x"}
+        project = copy.deepcopy(stored)
+        for section, values in project_overrides.items():
+            project[section].update(values)
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, stored):
+            db.store_project("p1", project)
+
+        assert (
+            db._projects_client.update_project.call_args.kwargs["cleared_fields"]
+            == expected_cleared
+        )
+
+    def test_store_empty_common_fields_unchanged_skips_orca(self, db):
+        stored = _stored_project_dict("op-a")
+        stored["spec"].pop("description")
+        project = copy.deepcopy(stored)
+        project["spec"]["description"] = ""
+        project["metadata"]["annotations"] = {}
+        with self._mock_api(db, stored):
+            db.store_project("p1", project)
+
+        db._projects_client.update_project.assert_not_called()
+
+    def test_store_without_baseline_updates_orca(self, db):
+        # A new project: Orca's waited create leaves MLRun's row online, so the local store works
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(db, None) as mock_api_call:
+            stored = db.store_project(
+                "p1", _stored_project_dict(None, params={"lr": "0.1"})
+            )
+
+        db._projects_client.update_project.assert_called_once()
+        (put,) = self._calls(mock_api_call, "PUT")
+        assert put.kwargs["params"] == {"mlrun-fields-only": True}
+        assert stored.spec.params == {"lr": "0.1"}
+
+    @pytest.mark.parametrize(
+        "server_op_id, expected_op_id, expected_labels",
+        [
+            # MLRun's row hasn't applied the SDK's Orca update (e.g. a failed fan-out): use
+            # Orca's op_id and common fields
+            ("op-a", "op-b", {"team": "ml"}),
+            # MLRun applied a newer Orca update: keep what MLRun returned
+            ("op-c", "op-c", {"team": "ds"}),
+        ],
+    )
+    def test_store_op_id_rule(self, db, server_op_id, expected_op_id, expected_labels):
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(
+                _stored_project_dict("op-b", labels={"team": "ml"})
+            )
+        )
+        with self._mock_api(
+            db,
+            _stored_project_dict("op-a"),
+            put_response=_stored_project_dict(server_op_id),
+        ):
+            stored = db.store_project(
+                "p1", _stored_project_dict("op-a", labels={"team": "ml"})
+            )
+
+        assert stored.status.op_id == expected_op_id
+        assert stored.metadata.labels == expected_labels
+
+    def test_store_orca_conflict_skips_mlrun_write(self, db):
+        db._projects_client.update_project.side_effect = (
+            mlrun.errors.MLRunConflictError("stale")
+        )
+        with self._mock_api(db, _stored_project_dict("op-b")) as mock_api_call:
+            with pytest.raises(mlrun.errors.MLRunConflictError):
+                db.store_project(
+                    "p1", _stored_project_dict("op-a", labels={"team": "ml"})
+                )
+
+        assert not self._calls(mock_api_call, "PUT")
+
+    def test_save_partial_failure_keeps_unsaved_changes_and_retry_succeeds(self, db):
+        project = mlrun.projects.MlrunProject.from_dict(
+            _stored_project_dict("op-a", labels={"team": "ml"}, params={"lr": "0.1"})
+        )
+        db._projects_client.update_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(
+                _stored_project_dict("op-b", labels={"team": "ml"})
+            )
+        )
+        with (
+            unittest.mock.patch.object(mlrun.db, "get_run_db", return_value=db),
+            unittest.mock.patch.object(project, "export"),
+        ):
+            with self._mock_api(
+                db,
+                _stored_project_dict("op-a"),
+                put_response=mlrun.errors.MLRunInternalServerError("db down"),
+            ):
+                with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
+                    project.save()
+
+            assert str(exc.value) == (
+                "Project 'p1': labels was saved. MLRun settings (params) were not saved: "
+                "db down. Run project.save() again to apply them."
+            )
+            assert exc.value.op_id == "op-b"
+            assert project.status.op_id == "op-b"
+            assert project.spec.params == {"lr": "0.1"}
+
+            # Orca's update reached MLRun's row, so the retry is a local write only
+            db._projects_client.update_project.reset_mock()
+            with self._mock_api(
+                db, _stored_project_dict("op-b", labels={"team": "ml"})
+            ) as mock_api_call:
+                project.save()
+
+        db._projects_client.update_project.assert_not_called()
+        (put,) = self._calls(mock_api_call, "PUT")
+        assert json.loads(put.kwargs["body"])["spec"]["params"] == {"lr": "0.1"}
+        assert project.spec.params == {"lr": "0.1"}
+        assert project.status.op_id == "op-b"
+
+    def test_patch_mlrun_fields_only_skips_orca(self, db):
+        with self._mock_api(db, None, put_response=_stored_project_dict("op-a")) as (
+            mock_api_call
+        ):
+            db.patch_project("p1", {"spec": {"params": {"lr": "0.1"}}})
+
+        db._projects_client.patch_project.assert_not_called()
+        (patch,) = self._calls(mock_api_call, "PATCH")
+        assert json.loads(patch.kwargs["body"]) == {"spec": {"params": {"lr": "0.1"}}}
+
+    def test_patch_mixed_splits_between_orca_and_mlrun(self, db):
+        db._projects_client.patch_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(
+            db, _stored_project_dict("op-a"), put_response=_stored_project_dict("op-a")
+        ) as mock_api_call:
+            patched = db.patch_project(
+                "p1",
+                {
+                    "metadata": {"labels": {"team": "ml"}},
+                    "spec": {"description": "d2", "params": {"lr": "0.1"}},
+                },
+            )
+
+        assert db._projects_client.patch_project.call_args.args[1] == {
+            "metadata": {"labels": {"team": "ml"}},
+            "spec": {"description": "d2"},
+        }
+        (patch,) = self._calls(mock_api_call, "PATCH")
+        assert json.loads(patch.kwargs["body"]) == {"spec": {"params": {"lr": "0.1"}}}
+        # MLRun's row hadn't applied Orca's patch yet
+        assert patched.status.op_id == "op-b"
+
+    def test_patch_orca_fields_only_returns_mlrun_project(self, db):
+        db._projects_client.patch_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(
+            db, _stored_project_dict("op-a", params={"lr": "0.1"})
+        ) as mock_api_call:
+            patched = db.patch_project("p1", {"metadata": {"labels": {"team": "ml"}}})
+
+        assert not self._calls(mock_api_call, "PATCH")
+        # Orca's project has no MLRun-only fields, so saving it back would drop them
+        assert patched.spec.params == {"lr": "0.1"}
+        assert patched.status.op_id == "op-b"
+
+    @pytest.mark.parametrize(
+        "reread_op_id, expected_op_id, expected_labels",
+        [
+            # MLRun's row hasn't applied the patch: use Orca's op_id and common fields
+            ("op-a", "op-b", {"team": "ml"}),
+            # MLRun applied a newer Orca update: keep what MLRun returned
+            ("op-c", "op-c", {"team": "ds"}),
+        ],
+    )
+    def test_patch_op_id_rule(self, db, reread_op_id, expected_op_id, expected_labels):
+        db._projects_client.patch_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(
+                _stored_project_dict("op-b", labels={"team": "ml"})
+            )
+        )
+        responses = iter(
+            [_stored_project_dict("op-a"), _stored_project_dict(reread_op_id)]
+        )
+
+        def api_call(method, path, error_message, **kwargs):
+            response = unittest.mock.Mock(status_code=200)
+            response.json.return_value = next(responses)
+            return response
+
+        with unittest.mock.patch.object(db, "api_call", side_effect=api_call):
+            patched = db.patch_project("p1", {"metadata": {"labels": {"team": "ml"}}})
+
+        assert patched.status.op_id == expected_op_id
+        assert patched.metadata.labels == expected_labels
+
+    def test_patch_partial_failure_raises(self, db):
+        db._projects_client.patch_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-b"))
+        )
+        with self._mock_api(
+            db, None, put_response=mlrun.errors.MLRunInternalServerError("db down")
+        ):
+            with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
+                db.patch_project(
+                    "p1",
+                    {
+                        "metadata": {"labels": {"team": "ml"}},
+                        "spec": {"params": {"lr": "0.1"}},
+                    },
+                )
+
+        assert exc.value.op_id == "op-b"
+        assert "labels was saved" in str(exc.value)
+        assert "MLRun settings (params)" in str(exc.value)

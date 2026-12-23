@@ -365,9 +365,12 @@ class Client(BaseClient, project_leader.Member):
         name: str,
         project: mlrun.common.schemas.Project,
         auth_info: mlrun.common.schemas.AuthInfo = mlrun.common.schemas.AuthInfo(),
+        cleared_fields: typing.Collection[str] = (),
     ):
         orchestrator = self._orca_orchestrator(auth_info)
-        response, op_id = orchestrator.update(name, project)
+        response, op_id = orchestrator.update(
+            name, project, cleared_fields=cleared_fields
+        )
         self._settle_update(
             orchestrator=orchestrator, name=name, response=response, op_id=op_id
         )

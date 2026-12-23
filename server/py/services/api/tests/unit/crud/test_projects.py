@@ -950,6 +950,149 @@ class TestUpdateProjectFollowerPersistence(
             assert matching.projects == expected_matches
 
 
+class TestStoreProjectMLRunFields(framework.tests.unit.common_fixtures.TestServiceBase):
+    """The local write used when Orca is the leader: MLRun-only fields from the request,
+    common fields and status from the stored row."""
+
+    _stored_op_id = uuid.UUID(int=1)
+
+    @pytest.fixture(autouse=True)
+    def _use_test_session(
+        self, db: sqlalchemy.orm.Session, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("framework.db.session.create_session", lambda: db)
+        monkeypatch.setattr("framework.db.session.close_session", lambda session: None)
+
+    def _create_stored_project(
+        self,
+        db: sqlalchemy.orm.Session,
+        state: mlrun.common.schemas.ProjectState = mlrun.common.schemas.ProjectState.online,
+    ):
+        framework.utils.singletons.db.get_db().create_project(
+            db,
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(
+                    name="proj", labels={"team": "ds"}, annotations={"a": "1"}
+                ),
+                spec=mlrun.common.schemas.ProjectSpec(
+                    owner="jsmith",
+                    description="stored",
+                    params={"keep": "1", "drop": "2"},
+                    source="git://stored",
+                    default_function_node_selector={"zone": "a"},
+                ),
+                status=mlrun.common.schemas.ProjectStatus(
+                    state=state, op_id=self._stored_op_id
+                ),
+            ),
+        )
+
+    def test_keeps_stored_common_fields_and_replaces_mlrun_fields(
+        self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
+    ):
+        self._create_stored_project(db)
+
+        projects_crud.Projects().store_project_mlrun_fields(
+            "proj",
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(
+                    name="proj", labels={"team": "other"}
+                ),
+                spec=mlrun.common.schemas.ProjectSpec(
+                    owner="someone-else",
+                    description="request",
+                    params={"keep": "1"},
+                    source="git://new",
+                    default_function_node_selector={"zone": "b"},
+                ),
+                # a stale op_id and state on the request must not reach the row
+                status=mlrun.common.schemas.ProjectStatus(
+                    state=mlrun.common.schemas.ProjectState.creating,
+                    op_id=uuid.UUID(int=9),
+                ),
+            ),
+        )
+
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.metadata.labels == {"team": "ds"}
+        assert stored.metadata.annotations == {"a": "1"}
+        assert stored.spec.owner == "jsmith"
+        assert stored.spec.description == "stored"
+        assert stored.status.op_id == self._stored_op_id
+        assert stored.status.state == mlrun.common.schemas.ProjectState.online
+        assert stored.spec.params == {"keep": "1"}
+        assert stored.spec.source == "git://new"
+        assert stored.spec.default_function_node_selector == {"zone": "b"}
+        record = framework.utils.singletons.db.get_db()._get_project_record(db, "proj")
+        assert record.source == "git://new"
+        assert record.default_function_node_selector == {"zone": "b"}
+        assert record.owner == "jsmith"
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            mlrun.common.schemas.ProjectState.creating,
+            mlrun.common.schemas.ProjectState.deleting,
+        ],
+    )
+    def test_rejects_project_that_is_not_settled(
+        self,
+        db: sqlalchemy.orm.Session,
+        reset_projects_singleton: None,
+        state: mlrun.common.schemas.ProjectState,
+    ):
+        self._create_stored_project(db, state=state)
+
+        with pytest.raises(mlrun.errors.MLRunPreconditionFailedError):
+            projects_crud.Projects().store_project_mlrun_fields(
+                "proj",
+                mlrun.common.schemas.Project(
+                    metadata=mlrun.common.schemas.ProjectMetadata(name="proj"),
+                    spec=mlrun.common.schemas.ProjectSpec(params={"new": "1"}),
+                ),
+            )
+
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.spec.params == {"keep": "1", "drop": "2"}
+
+    def test_missing_project_is_not_found(
+        self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
+    ):
+        with pytest.raises(mlrun.errors.MLRunNotFoundError):
+            projects_crud.Projects().store_project_mlrun_fields(
+                "proj",
+                mlrun.common.schemas.Project(
+                    metadata=mlrun.common.schemas.ProjectMetadata(name="proj")
+                ),
+            )
+
+    def test_follower_update_keeps_mlrun_fields(
+        self, db: sqlalchemy.orm.Session, reset_projects_singleton: None
+    ):
+        self._create_stored_project(db)
+
+        projects_crud.Projects().update_project_follower(
+            "proj",
+            mlrun.common.schemas.Project(
+                metadata=mlrun.common.schemas.ProjectMetadata(
+                    name="proj", labels={"team": "ml"}
+                ),
+                spec=mlrun.common.schemas.ProjectSpec(
+                    owner="jsmith", description="from orca"
+                ),
+            ),
+            uuid.UUID(int=2),
+            prev_op_id=self._stored_op_id,
+        )
+
+        stored = framework.utils.singletons.db.get_db().get_project(db, "proj")
+        assert stored.metadata.labels == {"team": "ml"}
+        assert stored.spec.description == "from orca"
+        assert stored.spec.params == {"keep": "1", "drop": "2"}
+        assert stored.spec.source == "git://stored"
+        assert stored.spec.default_function_node_selector == {"zone": "a"}
+
+
 def test_prepare_delete_project_absent_project_is_noop(
     reset_projects_singleton: None,
     patched_db_session: unittest.mock.MagicMock,

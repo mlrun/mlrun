@@ -261,3 +261,163 @@ def test_verify_action_execution_terminal_not_yet_terminal_raises_retryable(body
     # so callers driving a poll loop must be able to distinguish them from OrcaActionFailedError.
     with pytest.raises(mlrun.errors.MLRunRuntimeError):
         orca_projects.verify_action_execution_terminal(body, "p1", "op-id")
+
+
+def _stored(
+    owner="jsmith",
+    description="desc",
+    labels=None,
+    annotations=None,
+    state=mlrun.common.schemas.ProjectState.online,
+):
+    project = _project(
+        owner=owner, description=description, labels=labels, annotations=annotations
+    )
+    project.status = mlrun.common.schemas.ProjectStatus(
+        state=state, op_id=uuid.UUID(int=1)
+    )
+    return project
+
+
+@pytest.mark.parametrize(
+    "project, expected",
+    [
+        (_project(owner="jsmith", description="desc"), []),
+        # empty and missing values normalise the same way
+        (_project(owner="jsmith", description="desc", labels={}, annotations={}), []),
+        # owner=None keeps the stored owner
+        (_project(description="desc"), []),
+        (_project(owner="other", description="desc"), ["owner"]),
+        (_project(owner="jsmith", description="new"), ["description"]),
+        (_project(owner="jsmith", description="desc", labels={"a": "b"}), ["labels"]),
+        (
+            _project(owner="jsmith", description="desc", annotations={"a": "b"}),
+            ["annotations"],
+        ),
+        (
+            _project(
+                owner="jsmith",
+                description="desc",
+                desired_state=mlrun.common.schemas.ProjectDesiredState.archived,
+            ),
+            ["desired_state"],
+        ),
+        (
+            _project(owner="other", description="new", labels={"a": "b"}),
+            ["description", "labels", "owner"],
+        ),
+    ],
+)
+def test_changed_orca_fields(project, expected):
+    assert orca_projects.changed_orca_fields(project, _stored()) == expected
+
+
+def test_changed_orca_fields_compares_desired_state_with_stored_state():
+    stored = _stored(state=mlrun.common.schemas.ProjectState.archived)
+    archived = _project(
+        owner="jsmith",
+        description="desc",
+        desired_state=mlrun.common.schemas.ProjectDesiredState.archived,
+    )
+    assert orca_projects.changed_orca_fields(archived, stored) == []
+    assert orca_projects.changed_orca_fields(
+        _project(owner="jsmith", description="desc"), stored
+    ) == ["desired_state"]
+
+
+def test_changed_orca_fields_ignores_op_id_and_mlrun_fields():
+    project = _project(owner="jsmith", description="desc")
+    project.spec.params = {"lr": "0.1"}
+    project.status = mlrun.common.schemas.ProjectStatus(op_id=uuid.UUID(int=2))
+    assert orca_projects.changed_orca_fields(project, _stored()) == []
+
+
+def test_changed_orca_fields_without_baseline_is_changed():
+    assert orca_projects.changed_orca_fields(_project(owner="jsmith"), None) == [
+        "desired_state",
+        "owner",
+    ]
+
+
+def test_changed_mlrun_fields():
+    assert orca_projects.changed_mlrun_fields(
+        {"params": {"a": 1}, "source": "", "owner": "new", "goals": "g"},
+        {"params": {"a": 2}, "source": None, "owner": "old", "goals": "g"},
+    ) == ["params"]
+    assert orca_projects.changed_mlrun_fields({"params": {"a": 1}}, None) == ["params"]
+
+
+def test_split_patch():
+    orca_patch, mlrun_patch = orca_projects.split_patch(
+        {
+            "metadata": {"labels": {"a": "b"}, "name": "p1", "created": "c"},
+            "spec": {"owner": "jsmith", "params": {"x": 1}},
+            "status": {"state": "online"},
+        }
+    )
+    assert orca_patch == {
+        "metadata": {"labels": {"a": "b"}},
+        "spec": {"owner": "jsmith"},
+    }
+    assert mlrun_patch == {
+        "metadata": {"created": "c"},
+        "spec": {"params": {"x": 1}},
+        "status": {"state": "online"},
+    }
+
+
+@pytest.mark.parametrize(
+    "project, expected",
+    [
+        (
+            _project(owner="jsmith", description="", labels={}, annotations={}),
+            ["annotations", "description", "labels"],
+        ),
+        # None after the stored project had a value is a clear too
+        (_project(owner="jsmith", labels={"a": "b"}), ["annotations", "description"]),
+        # a changed non-empty value isn't a clear
+        (
+            _project(
+                owner="jsmith",
+                description="new",
+                labels={"a": "c"},
+                annotations={"a": "c"},
+            ),
+            [],
+        ),
+    ],
+)
+def test_cleared_orca_fields(project, expected):
+    stored = _stored(labels={"a": "b"}, annotations={"a": "b"})
+    assert orca_projects.cleared_orca_fields(project, stored) == expected
+
+
+def test_cleared_orca_fields_empty_to_empty_is_not_a_change():
+    project = _project(owner="jsmith", description="", labels={}, annotations={})
+    stored = _stored(description=None)
+    assert orca_projects.changed_orca_fields(project, stored) == []
+    assert orca_projects.cleared_orca_fields(project, stored) == []
+    assert orca_projects.cleared_orca_fields(project, None) == []
+
+
+def test_resolve_project_body_sends_cleared_fields_as_empty():
+    project = _project(owner="jsmith", labels={"keep": "1"})
+    body = orca_projects.resolve_project_body(
+        project, "op-1", cleared_fields=["description", "annotations"]
+    )
+    assert body["description"] == ""
+    assert body["annotations"] == {}
+    # not cleared, so the value goes through
+    assert body["labels"] == {"keep": "1"}
+    # without cleared fields an empty value is left out, so Orca keeps the stored one
+    assert "description" not in orca_projects.resolve_project_body(project, "op-1")
+
+
+def test_changed_mlrun_fields_without_baseline_ignores_new_project_defaults():
+    sdk_spec = mlrun.projects.project.MlrunProject.from_dict(
+        {"metadata": {"name": "p1"}, "spec": {"params": {"lr": "0.1"}}}
+    ).to_dict()["spec"]
+    server_spec = mlrun.common.schemas.ProjectSpec(params={"lr": "0.1"}).dict()
+
+    for spec in (sdk_spec, server_spec):
+        assert orca_projects.changed_mlrun_fields(spec, None) == ["params"]

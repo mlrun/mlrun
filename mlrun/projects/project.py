@@ -4279,7 +4279,15 @@ class MlrunProject(ModelObj):
         # write — DB is the source of truth for client-mode callers.
         if mlrun.client.get_active_client() is None:
             self.export(filepath)
-        project: MlrunProject = self.save_to_db(store)
+        try:
+            project: MlrunProject = self.save_to_db(store)
+        except mlrun.errors.MLRunProjectPartialSaveError as exc:
+            # Take only the new CAS token so a retry works. _enrich would replace the unsaved
+            # MLRun settings on this object with the stored ones.
+            if exc.op_id:
+                self.status.op_id = exc.op_id
+                self.status.state = exc.state
+            raise
 
         # Update this object with the enriched project returned by the API,
         # without losing runtime-only fields that aren't serialized (e.g. `spec.context`).

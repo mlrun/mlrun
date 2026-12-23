@@ -1318,6 +1318,30 @@ def test_delete_project_under_orca_leader_skips_log_cleanup(
     mocked_orca_deletion_member.post_delete_project.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "params, expected_mlrun_fields_only",
+    [({}, False), ({"mlrun-fields-only": "true"}, True)],
+)
+def test_store_project_passes_mlrun_fields_only(
+    client: TestClient,
+    mocked_orca_deletion_member: unittest.mock.MagicMock,
+    params: dict,
+    expected_mlrun_fields_only: bool,
+):
+    project = mlrun.common.schemas.Project(
+        metadata=mlrun.common.schemas.ProjectMetadata(name="project-name"),
+    )
+    mocked_orca_deletion_member.store_project.return_value = (project, False)
+
+    response = client.put("projects/project-name", params=params, json=project.dict())
+
+    assert response.status_code == HTTPStatus.OK.value
+    assert (
+        mocked_orca_deletion_member.store_project.call_args.kwargs["mlrun_fields_only"]
+        is expected_mlrun_fields_only
+    )
+
+
 def test_delete_project_under_orca_leader_force_delete_cleans_logs(
     client: TestClient,
     mocked_orca_deletion_member: unittest.mock.MagicMock,

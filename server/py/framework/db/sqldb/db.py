@@ -1717,7 +1717,7 @@ class SQLDB(DBInterface):
                     self._query(session, Project, name=project).with_entities(
                         Project.id
                     ).with_for_update(nowait=True, key_share=True).all()
-                    # records may have been added while the project lock was held by someone else
+                    # another store may have created the key's records before we got the project lock
                     self._lock_artifact_key_records(session, project, keys)
                 break
             except SQLAlchemyError as sql_err:

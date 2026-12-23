@@ -542,8 +542,23 @@ def _set_build_params(function, nuclio_spec, builder_env, project, auth_info=Non
             function
         )
     )
-    if image_pull_secret:
-        nuclio_spec.set_config("spec.imagePullSecrets", image_pull_secret)
+    image_pull_secrets = services.api.utils.builder.base.parse_secret_names(
+        image_pull_secret
+    )
+    if not image_pull_secrets:
+        pass
+    elif len(image_pull_secrets) == 1:
+        nuclio_spec.set_config("spec.imagePullSecrets", image_pull_secrets[0])
+    elif mlrun.runtimes.nuclio.function.validate_nuclio_version_compatibility("1.17.9"):
+        nuclio_spec.set_config("spec.imagePullSecretsList", image_pull_secrets)
+    else:
+        mlrun.utils.logger.warning(
+            "Nuclio does not support multiple image pull secrets, using the first one",
+            function=function.metadata.name,
+            nuclio_version=mlrun.mlconf.nuclio_version,
+            min_nuclio_version="1.17.9",
+        )
+        nuclio_spec.set_config("spec.imagePullSecrets", image_pull_secrets[0])
 
     if function.spec.base_image_pull:
         nuclio_spec.set_config("spec.build.noBaseImagesPull", False)

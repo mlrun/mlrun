@@ -1725,6 +1725,102 @@ def test_resolve_function_image_secret(
     )
 
 
+@pytest.mark.parametrize(
+    "default_secret_name,secret_name,expected_secret_name",
+    [
+        # the default applies even when the target image is outside the default registry
+        ("a", None, "a"),
+        ("a,b", "c", "a,b,c"),
+        # a user secret is added to the default rather than replacing it
+        ("a", "b", "a,b"),
+        ("a", "a", "a"),
+        # on overlap the user secret ends up last, so it wins per registry host
+        ("a,b", "a", "b,a"),
+        (" a , ,b,", None, "a,b"),
+        # resolving an already resolved value changes nothing
+        ("a,b", "a,b,c", "a,b,c"),
+        (None, "c", "c"),
+        (None, None, None),
+        # values without any secret name resolve to no secret
+        ("", "", None),
+        (" , ", ",", None),
+    ],
+)
+def test_resolve_function_image_secret_buildah(
+    monkeypatch, default_secret_name, secret_name, expected_secret_name
+):
+    monkeypatch.setattr(config.httpdb.builder, "builder_backend", "buildah")
+    monkeypatch.setattr(config.httpdb.builder, "docker_registry", "default-registry.io")
+    monkeypatch.setattr(
+        config.httpdb.builder, "docker_registry_secret", default_secret_name
+    )
+    assert (
+        services.api.utils.builder._resolve_function_image_secret(
+            "other-registry.io/test-image", secret_name
+        )
+        == expected_secret_name
+    )
+
+
+@pytest.mark.parametrize(
+    "default_secret_name,secret_name",
+    [("a,b", None), (None, "a,b"), ("a", "b,c")],
+)
+def test_resolve_function_image_secret_kaniko_rejects_multiple_secrets(
+    monkeypatch, default_secret_name, secret_name
+):
+    monkeypatch.setattr(config.httpdb.builder, "builder_backend", "kaniko")
+    monkeypatch.setattr(config.httpdb.builder, "docker_registry", "default-registry.io")
+    monkeypatch.setattr(
+        config.httpdb.builder, "docker_registry_secret", default_secret_name
+    )
+    with pytest.raises(mlrun.errors.MLRunInvalidArgumentError):
+        services.api.utils.builder._resolve_function_image_secret(
+            "default-registry.io/test-image", secret_name
+        )
+
+
+@pytest.mark.parametrize(
+    "secret_name,expected_secret_name",
+    [
+        ("a,", "a"),
+        (" a", "a"),
+        ("a,a", "a"),
+        (",a", "a"),
+        # no secret name at all
+        ("", None),
+        (",", None),
+        (" , ", None),
+    ],
+)
+def test_resolve_function_image_secret_kaniko_normalizes_single_secret(
+    monkeypatch, secret_name, expected_secret_name
+):
+    monkeypatch.setattr(config.httpdb.builder, "builder_backend", "kaniko")
+    monkeypatch.setattr(config.httpdb.builder, "docker_registry_secret", None)
+    assert (
+        services.api.utils.builder._resolve_function_image_secret(
+            "test-image", secret_name
+        )
+        == expected_secret_name
+    )
+
+
+@pytest.mark.parametrize(
+    "secret,expected",
+    [
+        (None, []),
+        ("", []),
+        ("a", ["a"]),
+        (" a , b ,, c,", ["a", "b", "c"]),
+        # a repeated name keeps its last position
+        ("a,b,a", ["b", "a"]),
+    ],
+)
+def test_parse_secret_names(secret, expected):
+    assert services.api.utils.builder.base.parse_secret_names(secret) == expected
+
+
 def _get_target_image_from_create_pod_mock():
     return _create_pod_mock_pod_spec().containers[0].args[5]
 

@@ -61,10 +61,9 @@ PULL_CREDENTIAL_EXCHANGE_INIT_CONTAINER_NAME = "registry-credential-exchange-pul
 
 _COPY_SECRET_AUTHFILE_INIT_CONTAINER_NAME = "copy-registry-auth-secret"
 
-# where a configured docker-config secret is mounted read-only before
-# append_secret_authfile_init_container copies it into the shared authfile.
+# parent of the per-secret mount directories (see secret_authfile_path), read before
+# append_secret_authfile_init_container writes the shared authfile.
 SECRET_AUTHFILE_DIR = "/auth-secret"
-SECRET_AUTHFILE_PATH = f"{SECRET_AUTHFILE_DIR}/config.json"
 
 _GCP_METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/"
@@ -129,16 +128,28 @@ def soft_fail_script(command: list[str], kind: str) -> str:
     )
 
 
-def append_secret_authfile_init_container(pod, authfile_path: str) -> None:
-    """Append the init container that copies a mounted docker-config secret into ``authfile_path``.
+def secret_authfile_path(index: int) -> str:
+    """Return where the ``index``-th docker-config secret is mounted (read-only) in the build pod."""
+    return f"{SECRET_AUTHFILE_DIR}/{index}/config.json"
 
-    Used when a static secret and cloud credential exchange are both configured (ML-12988): the
-    secret must already be mounted at :data:`SECRET_AUTHFILE_DIR` (read-only) rather than directly
-    at ``authfile_path``, since the credential-exchange init containers/scripts that run after this
-    one need to merge into that file, which a secret-backed volume mount doesn't allow. Runs first,
-    so those merges land on top of the secret's own entries.
 
-    Chmods the copy group-writable: init containers get no explicit security context (see
+def append_secret_authfile_init_container(
+    pod, authfile_path: str, secret_count: int = 1
+) -> None:
+    """Append the init container that merges the mounted docker-config secrets into ``authfile_path``.
+
+    Used when several static secrets, or a static secret and cloud credential exchange, are
+    configured (ML-12988): each secret must already be mounted read-only at
+    :func:`secret_authfile_path` (index = its position) rather than directly at ``authfile_path``,
+    since the credential-exchange init containers/scripts that run after this one need to merge into
+    that file, which a secret-backed volume mount doesn't allow. Runs first, so those merges land on
+    top of the secrets' own entries.
+
+    The secrets are merged per registry host in index order: when several carry credentials for the
+    same host, the highest index wins. Only ``auths`` is merged (see
+    :func:`merge_secret_authfiles_script`); a single secret is copied as is.
+
+    Makes the result group-writable: init containers get no explicit security context (see
     :class:`~framework.utils.singletons.k8s.BasePod`), so this container's own UID depends entirely
     on ``buildah_image``'s default user, which needn't match the main container's (fixed to 1000 -
     see ``_caps_security_context`` in buildah.py) or any other credential-exchange init container's.
@@ -147,19 +158,36 @@ def append_secret_authfile_init_container(pod, authfile_path: str) -> None:
     group-owned by the same GID no matter its own UID, so group-write is enough without resorting to
     world-writable.
 
+    Not soft-failed: a secret that is missing or malformed is a real misconfiguration.
+
     :param pod: The Buildah build pod being constructed.
-    :param authfile_path: Where to copy the secret's docker-config content to.
+    :param authfile_path: Where to write the merged docker-config content to.
+    :param secret_count: How many secrets are mounted, in priority order (later wins).
     """
     # buildah_image, not _credential_exchange_image(): the main container always pulls it anyway,
-    # so this copy step never costs an extra image pull - unlike the credential-exchange image,
-    # which a GAR-only build (no ECR/ACR init container of its own) would otherwise never need. It
-    # already ships coreutils (see BuildahBackend's docstring), so `cp`/`chmod` are available.
+    # so this step never costs an extra image pull - unlike the credential-exchange image, which a
+    # GAR-only build (no ECR/ACR init container of its own) would otherwise never need.
+    if secret_count == 1:
+        # a lone secret needs no merge, so keep the plain copy - it only needs coreutils (see
+        # BuildahBackend's docstring), not the python3 that merging several secrets relies on.
+        pod.append_init_container(
+            config.httpdb.builder.buildah_image,
+            command=["/bin/sh", "-c"],
+            args=[
+                f"cp {shlex.quote(secret_authfile_path(0))} {shlex.quote(authfile_path)} && "
+                f"chmod 0660 {shlex.quote(authfile_path)}"
+            ],
+            name=_COPY_SECRET_AUTHFILE_INIT_CONTAINER_NAME,
+        )
+        return
+
+    # python3 of the stock image is already relied on by the GAR script (see gar_credential_exchange_script)
     pod.append_init_container(
         config.httpdb.builder.buildah_image,
-        command=["/bin/sh", "-c"],
+        command=["python3", "-c", merge_secret_authfiles_script()],
         args=[
-            f"cp {shlex.quote(SECRET_AUTHFILE_PATH)} {shlex.quote(authfile_path)} && "
-            f"chmod 0660 {shlex.quote(authfile_path)}"
+            authfile_path,
+            *(secret_authfile_path(index) for index in range(secret_count)),
         ],
         name=_COPY_SECRET_AUTHFILE_INIT_CONTAINER_NAME,
     )
@@ -290,6 +318,28 @@ def gar_credential_exchange_script(registry: str, authfile_path: str) -> str:
         f"doc = json.load(open({authfile_path!r})) if os.path.exists({authfile_path!r}) else {{}}",
         f"doc.setdefault('auths', {{}})[{registry!r}] = {{'auth': auth}}",
         f"json.dump(doc, open({authfile_path!r}, 'w'))",
+    ]
+    return "\n".join(lines)
+
+
+def merge_secret_authfiles_script() -> str:
+    """Return the Python source that merges docker-config secrets into one authfile.
+
+    Run as ``python3 -c <source> <output authfile> <secret authfile>...``. Only ``auths`` is merged,
+    per registry host, so a later secret wins on a clash. Other docker-config keys (``credHelpers``,
+    ``credsStore``) are dropped on purpose, like nuclio's own merge: they name credential helper
+    binaries the Buildah image doesn't ship, and would bypass the merged ``auths``.
+
+    :return: The Python source to run.
+    """
+    lines = [
+        "import json, os, sys",
+        "out, *sources = sys.argv[1:]",
+        "auths = {}",
+        "for source in sources:",
+        "    auths.update(json.load(open(source)).get('auths', {}))",
+        "json.dump({'auths': auths}, open(out, 'w'))",
+        "os.chmod(out, 0o660)",
     ]
     return "\n".join(lines)
 

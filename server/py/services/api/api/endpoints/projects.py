@@ -27,6 +27,7 @@ from mlrun.utils import logger
 import framework.api.deps
 import framework.api.utils
 import framework.utils.auth.verifier
+import framework.utils.background_tasks
 import framework.utils.clients.chief
 import framework.utils.helpers
 import framework.utils.project_formats
@@ -46,6 +47,7 @@ router = fastapi.APIRouter()
 async def create_project(
     project: mlrun.common.schemas.Project,
     response: fastapi.Response,
+    background_tasks: fastapi.BackgroundTasks,
     # TODO: we're in a http request context here, therefore it doesn't make sense that by default it will hold the
     #  request until the process will be completed - after UI supports waiting - change default to False
     wait_for_completion: bool = fastapi.Query(True, alias="wait-for-completion"),
@@ -62,7 +64,7 @@ async def create_project(
             mlrun.common.schemas.AuthorizationAction.create,
             auth_info,
         )
-    project, is_running_in_background = await run_in_threadpool(
+    created_project, is_running_in_background = await run_in_threadpool(
         get_project_member().create_project,
         db_session,
         project,
@@ -70,15 +72,16 @@ async def create_project(
         wait_for_completion=wait_for_completion,
     )
     if is_running_in_background:
+        _store_new_project_mlrun_fields(background_tasks, db_session, project)
         return fastapi.Response(status_code=http.HTTPStatus.ACCEPTED.value)
 
     await framework.utils.auth.verifier.AuthVerifier().ensure_project_permissions(
-        project.metadata.name,
+        created_project.metadata.name,
         auth_info,
     )
 
     response.status_code = http.HTTPStatus.CREATED.value
-    return project
+    return created_project
 
 
 @router.put(
@@ -91,6 +94,7 @@ async def create_project(
 async def store_project(
     project: mlrun.common.schemas.Project,
     name: str,
+    background_tasks: fastapi.BackgroundTasks,
     # TODO: we're in a http request context here, therefore it doesn't make sense that by default it will hold the
     #  request until the process will be completed - after UI supports waiting - change default to False
     wait_for_completion: bool = fastapi.Query(True, alias="wait-for-completion"),
@@ -107,7 +111,7 @@ async def store_project(
     await _ensure_project_create_or_update_permissions(
         db_session, name, auth_info, requested_project=project
     )
-    project, is_running_in_background = await run_in_threadpool(
+    stored_project, is_running_in_background = await run_in_threadpool(
         get_project_member().store_project,
         db_session,
         name,
@@ -117,14 +121,15 @@ async def store_project(
         mlrun_fields_only=mlrun_fields_only,
     )
     if is_running_in_background:
+        _store_new_project_mlrun_fields(background_tasks, db_session, project)
         return fastapi.Response(status_code=http.HTTPStatus.ACCEPTED.value)
 
     await framework.utils.auth.verifier.AuthVerifier().ensure_project_permissions(
-        project.metadata.name,
+        stored_project.metadata.name,
         auth_info,
     )
 
-    return project
+    return stored_project
 
 
 @router.patch(
@@ -585,6 +590,28 @@ async def load_project(
         project=project,
     )
     return {"data": run.to_dict()}
+
+
+def _store_new_project_mlrun_fields(
+    background_tasks: fastapi.BackgroundTasks,
+    db_session: sqlalchemy.orm.Session,
+    project: mlrun.common.schemas.Project,
+):
+    # Orca's create carries only the common fields. When the request didn't wait for it, the
+    # MLRun-only fields are stored locally as soon as MLRun holds the project.
+    if mlrun.mlconf.httpdb.projects.leader != "orca":
+        return
+    framework.utils.background_tasks.ProjectBackgroundTasksHandler().create_background_task(
+        db_session,
+        project.metadata.name,
+        background_tasks,
+        services.api.crud.Projects().store_new_project_mlrun_fields,
+        None,
+        None,
+        None,
+        project.metadata.name,
+        project,
+    )
 
 
 async def _verify_patch_project_permissions(

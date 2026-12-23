@@ -28,6 +28,7 @@ import mlrun.common.formatters
 import mlrun.common.schemas
 import mlrun.errors
 import mlrun.runtimes.constants
+import mlrun.utils.orca_projects
 import mlrun.utils.singleton
 import mlrun_pipelines.client
 from mlrun.utils import logger, retry_until_successful
@@ -1439,6 +1440,7 @@ class Projects(
         self,
         name: str,
         project: mlrun.common.schemas.Project,
+        allow_creating: bool = False,
     ) -> None:
         """
         Store the MLRun-only fields of ``project`` locally, for when Orca is the leader. The fields
@@ -1451,7 +1453,12 @@ class Projects(
         fields are still last-write-wins. ``status.updated_at`` isn't stamped, since it tracks
         what MLRun applied from Orca.
 
-        :raises mlrun.errors.MLRunPreconditionFailedError: The project isn't online or archived.
+        :param allow_creating: Also store while the project is still creating, for the fields a
+            create carried: Orca's create sends only the common fields, and nothing else can write
+            to the project until it is online.
+
+        :raises mlrun.errors.MLRunPreconditionFailedError: The project isn't online or archived
+            (or creating, with ``allow_creating``).
         """
         session = framework.db.session.create_session()
         try:
@@ -1460,13 +1467,16 @@ class Projects(
             )
             if existing is None:
                 raise mlrun.errors.MLRunNotFoundError(f"Project {name} not found")
-            if existing.status.state not in (
+            allowed_states = {
                 mlrun.common.schemas.ProjectState.online,
                 mlrun.common.schemas.ProjectState.archived,
-            ):
+            }
+            if allow_creating:
+                allowed_states.add(mlrun.common.schemas.ProjectState.creating)
+            if existing.status.state not in allowed_states:
                 raise mlrun.errors.MLRunPreconditionFailedError(
-                    f"Project {name} is {existing.status.state}, its MLRun settings can only be "
-                    "stored while it is online or archived"
+                    f"Project {name} is {existing.status.state}, its MLRun settings can't be "
+                    "stored in this state"
                 )
             stored = self.get_project(session, name)
             updated = project.model_copy(deep=True)
@@ -1479,6 +1489,51 @@ class Projects(
             self.store_project(session, name, updated)
         finally:
             framework.db.session.close_session(session)
+
+    def store_new_project_mlrun_fields(
+        self,
+        name: str,
+        project: mlrun.common.schemas.Project,
+    ) -> None:
+        """
+        Store the MLRun-only fields of a project whose create didn't wait for Orca, as soon as
+        MLRun holds the project (creating or online). Used as a background task, retrying for up
+        to ``httpdb.projects.iguazio_project_states_poll_timeout`` while the project isn't there
+        yet.
+
+        :raises mlrun.errors.MLRunRetryExhaustedError: MLRun didn't hold the project in time, or
+            the project is being deleted (which ends the retries at once).
+        """
+        try:
+            retry_until_successful(
+                humanfriendly.parse_timespan(
+                    mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_interval
+                ),
+                humanfriendly.parse_timespan(
+                    mlrun.mlconf.httpdb.projects.iguazio_project_states_poll_timeout
+                ),
+                logger,
+                False,
+                self.store_project_mlrun_fields,
+                name,
+                project,
+                fatal_exceptions=(mlrun.errors.MLRunPreconditionFailedError,),
+                allow_creating=True,
+            )
+        except mlrun.errors.MLRunRetryExhaustedError as exc:
+            logger.warning(
+                "Failed to store the MLRun-specific fields of a created project, they were NOT "
+                "saved. If the project comes online, run project.save() to save them",
+                project=name,
+                not_saved_fields=mlrun.utils.orca_projects.changed_mlrun_fields(
+                    project.dict()["spec"], None
+                ),
+                exc=mlrun.errors.err_to_str(exc),
+            )
+            raise
+        logger.info(
+            "Stored the MLRun-specific fields of a created project", project=name
+        )
 
     def get_follower_project_snapshot(
         self,

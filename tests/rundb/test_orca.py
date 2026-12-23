@@ -23,6 +23,8 @@ import mlrun.db.httpdb
 import mlrun.db.orca
 import mlrun.errors
 import mlrun.projects.project
+import mlrun.utils.orca_client
+import mlrun.utils.orca_projects
 
 ORCA_API_URL = "https://igz-api.example.com"
 
@@ -717,7 +719,6 @@ class TestHTTPRunDBOrcaGate:
     @pytest.mark.parametrize(
         "method_name,args,orca_method_name,orca_args",
         [
-            ("create_project", (), "create_project", ()),
             ("delete_project", ("gated",), "delete_project", ("gated",)),
         ],
     )
@@ -1130,3 +1131,76 @@ class TestHTTPRunDBOrcaProjectUpdate:
         assert exc.value.op_id == "op-b"
         assert "labels was saved" in str(exc.value)
         assert "MLRun settings (params)" in str(exc.value)
+
+    def test_create_stores_full_project_in_mlrun_after_orca_create(self, db):
+        db._projects_client.create_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-a"))
+        )
+        project = _stored_project_dict(None, params={"lr": "0.1"})
+        with self._mock_api(db, None) as mock_api_call:
+            created = db.create_project(project)
+
+        assert (
+            db._projects_client.create_project.call_args.kwargs["wait_for_completion"]
+            is True
+        )
+        (put,) = self._calls(mock_api_call, "PUT")
+        assert put.args[1] == "projects/p1"
+        # the server must not update Orca again
+        assert put.kwargs["params"] == {"mlrun-fields-only": True}
+        body = json.loads(put.kwargs["body"])
+        assert body["spec"]["params"] == {"lr": "0.1"}
+        assert body["status"]["op_id"] == "op-a"
+        assert created.spec.params == {"lr": "0.1"}
+
+    def test_create_mlrun_store_failure_raises_partial_save(self, db):
+        db._projects_client.create_project.return_value = (
+            mlrun.projects.MlrunProject.from_dict(_stored_project_dict("op-a"))
+        )
+        with self._mock_api(
+            db, None, put_response=mlrun.errors.MLRunInternalServerError("db down")
+        ):
+            with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
+                db.create_project(_stored_project_dict(None, params={"lr": "0.1"}))
+
+        assert str(exc.value) == (
+            "Project 'p1' was accepted by Orca, but its MLRun-specific fields "
+            "(params) were NOT saved: db down. If the project isn't online "
+            "yet, Orca's reconciliation may still create it. To save these fields, wait until "
+            "mlrun.get_run_db().get_project('p1').status.state == 'online', then run "
+            "project.save()."
+        )
+        assert exc.value.op_id == "op-a"
+
+    @pytest.mark.parametrize("action_failed", [True, False], ids=["failed", "timeout"])
+    def test_create_orca_not_completed_raises_partial_save_and_skips_mlrun(
+        self, db, action_failed: bool
+    ):
+        error = mlrun.errors.MLRunRetryExhaustedError("create failed")
+        if action_failed:
+            error.__cause__ = mlrun.utils.orca_projects.OrcaActionFailedError(
+                "nuclio is down"
+            )
+        db._projects_client.create_project.side_effect = error
+        with self._mock_api(db, None) as mock_api_call:
+            with pytest.raises(mlrun.errors.MLRunProjectPartialSaveError) as exc:
+                db.create_project(_stored_project_dict(None, params={"lr": "0.1"}))
+
+        cause = (
+            "create failed, caused by: nuclio is down"
+            if action_failed
+            else "create failed"
+        )
+        assert str(exc.value) == (
+            "Project 'p1' was accepted by Orca, but its MLRun-specific fields "
+            f"(params) were NOT saved: {cause}. If the project isn't "
+            "online yet, Orca's reconciliation may still create it. To save these fields, "
+            "wait until mlrun.get_run_db().get_project('p1').status.state == 'online', then "
+            "run project.save()."
+        )
+        # the original error stays chained, still recognisable as a failed Orca action
+        assert exc.value.__cause__ is error
+        assert mlrun.utils.orca_client.is_action_failed(error) is action_failed
+        # no CAS token to take, the create hasn't completed
+        assert exc.value.op_id is None
+        assert not self._calls(mock_api_call, "PUT")

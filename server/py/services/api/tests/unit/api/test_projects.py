@@ -49,6 +49,7 @@ import framework.api.utils
 import framework.utils.auth.verifier
 import framework.utils.background_tasks
 import framework.utils.clients.log_collector
+import framework.utils.projects.follower
 import framework.utils.singletons.db
 import framework.utils.singletons.k8s
 import framework.utils.singletons.project_member
@@ -1362,6 +1363,126 @@ def test_delete_project_under_orca_leader_force_delete_cleans_logs(
     mocked_orca_deletion_member.post_delete_project.assert_awaited_once_with(
         "project-name"
     )
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [("POST", "projects"), ("PUT", "projects/project-name")],
+)
+@pytest.mark.parametrize("leader", ["orca", "nop"])
+def test_create_in_background_stores_mlrun_fields_when_online(
+    db: Session,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    leader: str,
+):
+    monkeypatch.setattr(mlrun.mlconf.httpdb.projects, "leader", leader)
+    member = unittest.mock.MagicMock()
+    member.create_project.return_value = (None, True)
+    member.store_project.return_value = (None, True)
+    monkeypatch.setattr(projects_endpoints, "get_project_member", lambda: member)
+    monkeypatch.setattr(
+        projects_endpoints,
+        "_ensure_project_create_or_update_permissions",
+        AsyncMock(),
+    )
+    store_new_project_fields = unittest.mock.Mock(
+        __name__="store_new_project_mlrun_fields"
+    )
+    monkeypatch.setattr(
+        services.api.crud.Projects,
+        "store_new_project_mlrun_fields",
+        store_new_project_fields,
+    )
+
+    response = client.request(
+        method,
+        path,
+        params={"wait-for-completion": False},
+        json={
+            "metadata": {"name": "project-name"},
+            "spec": {"params": {"lr": "0.1"}, "source": "git://repo"},
+        },
+    )
+
+    assert response.status_code == HTTPStatus.ACCEPTED.value
+    if leader != "orca":
+        store_new_project_fields.assert_not_called()
+        return
+    store_new_project_fields.assert_called_once()
+    name, project = store_new_project_fields.call_args.args
+    assert name == "project-name"
+    assert project.spec.params == {"lr": "0.1"}
+    assert project.spec.source == "git://repo"
+
+
+@pytest.mark.parametrize(
+    "method, path, params, leader_method",
+    [
+        ("POST", "projects", {}, "create_project"),
+        ("PUT", "projects/project-name", {}, "store_project"),
+        ("POST", "projects/project-name/load", {"url": "git://repo"}, "create_project"),
+    ],
+    ids=["create", "store", "load"],
+)
+@pytest.mark.parametrize("fields_saved", [False, True], ids=["not-saved", "saved"])
+def test_orca_create_not_completed_while_waiting_returns_clear_error(
+    db: Session,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    params: dict,
+    leader_method: str,
+    fields_saved: bool,
+):
+    # The create action failed and Orca keeps the project creating - the caller waited, so it
+    # gets an error saying the MLRun fields weren't saved, not an empty 202 (or, for /load, an
+    # AttributeError on the missing project)
+    monkeypatch.setattr(mlrun.mlconf.httpdb.projects, "leader", "nop")
+    member = framework.utils.projects.follower.Member()
+    member.initialize()
+    member._leader_name = "orca"
+    member._leader_client = unittest.mock.MagicMock()
+    getattr(member._leader_client, leader_method).return_value = True
+    monkeypatch.setattr(projects_endpoints, "get_project_member", lambda: member)
+    monkeypatch.setattr(
+        projects_endpoints,
+        "_ensure_project_create_or_update_permissions",
+        AsyncMock(),
+    )
+    if fields_saved:
+        # MLRun's own prepare-create already holds the project, creating
+        monkeypatch.setattr(
+            services.api.crud.Projects,
+            "store_project_mlrun_fields",
+            unittest.mock.Mock(),
+        )
+    create_runner = unittest.mock.Mock()
+    monkeypatch.setattr(services.api.crud.LoadRunner, "create_runner", create_runner)
+
+    response = client.request(
+        method,
+        path,
+        params={"wait-for-completion": True, **params},
+        json=None
+        if leader_method == "create_project" and params
+        else {"metadata": {"name": "project-name"}, "spec": {"params": {"lr": "0.1"}}},
+    )
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR.value
+    detail = response.json()["detail"]
+    assert "MLRunProjectPartialSaveError" in detail
+    assert "Project 'project-name' was accepted by Orca" in detail
+    if fields_saved:
+        assert "were saved, but the project isn't online yet" in detail
+    else:
+        assert "were NOT saved" in detail
+        assert "Orca's reconciliation may still create it" in detail
+    # /load doesn't go on to load the project
+    create_runner.assert_not_called()
 
 
 def test_project_with_invalid_node_selector(

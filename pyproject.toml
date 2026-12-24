@@ -172,6 +172,7 @@ ignore_imports = [
     "server.py.framework.tests.unit.common_fixtures -> services",
     "server.py.framework.tests.unit.db.common_fixtures -> services",
     "server.py.framework.tests.integration.db.* -> services",
+    "server.py.framework.tests.integration.test_artifact_tagging -> services",
 ]
 
 [tool.coverage.run]

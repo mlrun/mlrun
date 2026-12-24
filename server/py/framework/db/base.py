@@ -104,8 +104,21 @@ class DBInterface(ABC):
         pass
 
     @abstractmethod
+    def list_runs_state_and_update_time(
+        self,
+        session,
+        project: str,
+        uids: list[str],
+    ) -> dict[str, tuple[str, datetime.datetime]]:
+        pass
+
+    @abstractmethod
     def update_runs_requested_logs(
-        self, session, uids: list[str], requested_logs: bool = True
+        self,
+        session,
+        uids: list[str],
+        requested_logs: bool = True,
+        update_last_update_time: bool = True,
     ):
         pass
 

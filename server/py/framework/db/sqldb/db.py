@@ -1703,7 +1703,7 @@ class SQLDB(DBInterface):
         attempts = 0
         while True:
             attempts += 1
-            self._begin_artifact_write_transaction(session)
+            self._commit_and_set_isolation_for_locking(session)
             path = "existing_key"
             try:
                 # lock existing records first - before anything of this transaction is written
@@ -1752,13 +1752,14 @@ class SQLDB(DBInterface):
         )
         return acquired_at
 
-    def _begin_artifact_write_transaction(self, session: Session):
+    def _commit_and_set_isolation_for_locking(self, session: Session):
         """
-        End the open transaction, if any, so that the locks are the first statements of a new one. On MySQL the new
-        transaction runs at READ COMMITTED: every read then sees what was committed before it (rather than a
-        snapshot taken before waiting for a lock, as in the default REPEATABLE READ) and locking reads take no gap
-        locks, which would otherwise make writers of unrelated projects deadlock. PostgreSQL already reads this way
-        by default, and SQLite serializes writers.
+        Commit the session's open transaction, if any (including any pending changes of the caller, which are kept),
+        so that the locks that follow are the first statements of a new transaction. On MySQL that new transaction
+        runs at READ COMMITTED: every read then sees what was committed before it (rather than a snapshot taken
+        before waiting for a lock, as in the default REPEATABLE READ) and locking reads take no gap locks, which
+        would otherwise make writers of unrelated projects deadlock. PostgreSQL already reads this way by default,
+        and SQLite serializes writers.
         """
         session.commit()
         if session.get_bind().dialect.name == mlrun.common.db.dialects.Dialects.MYSQL:

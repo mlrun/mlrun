@@ -8619,6 +8619,7 @@ class SQLDB(DBInterface):
         project: str,
     ) -> None:
         meps = []
+        function_tag = function_tag or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
         function_record = self._get_mep_function(
             session=session,
             function_name=function_name,
@@ -8650,16 +8651,18 @@ class SQLDB(DBInterface):
         session,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,
     ) -> str:
+        function_tag = (
+            model_endpoint.spec.function_tag
+            or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
+        )
         function_record = self._get_mep_function(
             session=session,
             function_name=model_endpoint.spec.function_name,
-            function_tag=model_endpoint.spec.function_tag,
+            function_tag=function_tag,
             project=model_endpoint.metadata.project,
         )
         if function_record is not None:
-            obj_name_suffix = (
-                f"{function_record.name}-{model_endpoint.spec.function_tag}"
-            )
+            obj_name_suffix = f"{function_record.name}-{function_tag}"
         else:
             obj_name_suffix = None
         mep = self._create_mep_record_to_store(model_endpoint, function_record)

@@ -211,6 +211,56 @@ class TestModelEndpoint(TestDatabaseBase):
             "project-1/function-1@unversioned-latest"
         )
 
+    @pytest.mark.parametrize("function_tag", [None, ""])
+    def test_latest_link_survives_versioned_function_store_with_default_tag(
+        self, function_tag: str | None
+    ) -> None:
+        """An endpoint stored without a function tag resolves to "latest", so it must follow the "latest" tag too."""
+        self._store_function()
+        self._db.store_model_endpoint(
+            self._db_session,
+            mlrun.common.schemas.ModelEndpoint(
+                metadata={"name": "endpoint-single", "project": "project-1"},
+                spec={"function_name": "function-1", "function_tag": function_tag},
+                status={"monitoring_mode": "enabled"},
+            ),
+        )
+        self._db.store_model_endpoints(
+            self._db_session,
+            [
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": "endpoint-batch", "project": "project-1"},
+                    spec={"function_name": "function-1"},
+                    status={"monitoring_mode": "enabled"},
+                )
+            ],
+            function_name="function-1",
+            function_tag=function_tag,
+            project="project-1",
+        )
+
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        hash_key = self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            "function-1",
+            "project-1",
+            "latest",
+            versioned=True,
+        )
+
+        for endpoint_name in ("endpoint-single", "endpoint-batch"):
+            endpoint = self._db.get_model_endpoint(
+                self._db_session,
+                name=endpoint_name,
+                project="project-1",
+                function_name="function-1",
+                function_tag="latest",
+            )
+            assert endpoint.spec.function_uri == f"project-1/function-1@{hash_key}"
+
     def test_function_tag_move_ignores_tag_with_same_suffix(self) -> None:
         """Tags "v1" and "function-1-v1" of one function share a versioned record, and the endpoint tag object name
         of the second tag also ends with "-function-1-v1". Moving "v1" must not re-link that endpoint."""

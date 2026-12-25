@@ -211,6 +211,63 @@ class TestModelEndpoint(TestDatabaseBase):
             "project-1/function-1@unversioned-latest"
         )
 
+    def test_function_tag_move_ignores_tag_with_same_suffix(self) -> None:
+        """Tags "v1" and "function-1-v1" of one function share a versioned record, and the endpoint tag object name
+        of the second tag also ends with "-function-1-v1". Moving "v1" must not re-link that endpoint."""
+        function = self._generate_function(
+            function_name="function-1", project="project-1", tag="v1"
+        )
+        hash_keys = {
+            self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                tag,
+                versioned=True,
+            )
+            for tag in ("v1", "function-1-v1")
+        }
+        assert len(hash_keys) == 1, "tags are expected to share one function record"
+        (shared_hash_key,) = hash_keys
+        for endpoint_name, function_tag in (("ep-a", "v1"), ("ep-b", "function-1-v1")):
+            self._db.store_model_endpoint(
+                self._db_session,
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": endpoint_name, "project": "project-1"},
+                    spec={"function_name": "function-1", "function_tag": function_tag},
+                    status={"monitoring_mode": "enabled"},
+                ),
+            )
+
+        function.spec.description = "changed"
+        new_hash_key = self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            "function-1",
+            "project-1",
+            "v1",
+            versioned=True,
+        )
+        assert new_hash_key != shared_hash_key
+
+        endpoint_a = self._db.get_model_endpoint(
+            self._db_session,
+            name="ep-a",
+            project="project-1",
+            function_name="function-1",
+            function_tag="v1",
+        )
+        assert endpoint_a.spec.function_uri == f"project-1/function-1@{new_hash_key}"
+        endpoint_b = self._db.get_model_endpoint(
+            self._db_session,
+            name="ep-b",
+            project="project-1",
+            function_name="function-1",
+            function_tag="function-1-v1",
+        )
+        assert endpoint_b.spec.function_uri == f"project-1/function-1@{shared_hash_key}"
+
     def test_sanity(self) -> None:
         uids = []
         # store artifact

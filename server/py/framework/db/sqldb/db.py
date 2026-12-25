@@ -2839,7 +2839,9 @@ class SQLDB(DBInterface):
         On function-tag move to a new function, endpoints linked to the record currently holding the tag
         would be left pointing to the wrong function.
         Re-link the ones that were created under this function-tag to the new record that takes it.
-        Such endpoints are recognized by their obj_name which ends with "-<function name>-<function tag>".
+        Such endpoints are recognized by the obj_name of their tag, which is exactly
+        "<endpoint name>-<function name>-<function tag>" (see store_model_endpoint), so a longer
+        function tag that merely ends with this function tag does not match.
         """
         fn_tag_record = self._query(
             session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
@@ -2853,9 +2855,8 @@ class SQLDB(DBInterface):
             .filter(
                 ModelEndpoint.function_id == fn_tag_record.obj_id,
                 ModelEndpoint.Tag.project == project,
-                ModelEndpoint.Tag.obj_name.endswith(
-                    f"-{fn_name}-{fn_tag}", autoescape=True
-                ),
+                ModelEndpoint.Tag.obj_name
+                == ModelEndpoint.name.concat(f"-{fn_name}-{fn_tag}"),
             )
         ]
         if not endpoint_ids:

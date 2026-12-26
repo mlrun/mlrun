@@ -2826,8 +2826,42 @@ class SQLDB(DBInterface):
         # flush the function and let tag_objects_v2 commit it together with its
         # tag, so a concurrent reader never sees it without its "latest" tag
         self._flush(session, [fn])
+        self._move_model_endpoints_with_function_tag(
+            session, fn, project=project, fn_name=name, fn_tag=tag
+        )
         self.tag_objects_v2(session, [fn], project, tag)
         return hash_key
+
+    def _move_model_endpoints_with_function_tag(
+        self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
+    ) -> None:
+        """
+        On function-tag move to a new function, this helper moves endpoints linked to the function-tag
+        from the current function to the new function.
+        Such endpoints are recognized by their tag's obj_name, which is in the format
+        "<endpoint name>-<function name>-<function tag>"
+        """
+        fn_tag_record = self._query(
+            session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
+        ).one_or_none()
+        if not fn_tag_record or fn_tag_record.obj_id in (None, new_fn.id):
+            return
+        endpoint_ids = [
+            row.id
+            for row in session.query(ModelEndpoint.id)
+            .join(ModelEndpoint.Tag, ModelEndpoint.Tag.obj_id == ModelEndpoint.id)
+            .filter(
+                ModelEndpoint.function_id == fn_tag_record.obj_id,
+                ModelEndpoint.Tag.project == project,
+                ModelEndpoint.Tag.obj_name
+                == ModelEndpoint.name.concat(f"-{fn_name}-{fn_tag}"),
+            )
+        ]
+        if not endpoint_ids:
+            return
+        session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
+            {ModelEndpoint.function_id: new_fn.id}, synchronize_session=False
+        )
 
     def list_functions(
         self,
@@ -8583,6 +8617,7 @@ class SQLDB(DBInterface):
         project: str,
     ) -> None:
         meps = []
+        function_tag = function_tag or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
         function_record = self._get_mep_function(
             session=session,
             function_name=function_name,
@@ -8614,16 +8649,18 @@ class SQLDB(DBInterface):
         session,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,
     ) -> str:
+        function_tag = (
+            model_endpoint.spec.function_tag
+            or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
+        )
         function_record = self._get_mep_function(
             session=session,
             function_name=model_endpoint.spec.function_name,
-            function_tag=model_endpoint.spec.function_tag,
+            function_tag=function_tag,
             project=model_endpoint.metadata.project,
         )
         if function_record is not None:
-            obj_name_suffix = (
-                f"{function_record.name}-{model_endpoint.spec.function_tag}"
-            )
+            obj_name_suffix = f"{function_record.name}-{function_tag}"
         else:
             obj_name_suffix = None
         mep = self._create_mep_record_to_store(model_endpoint, function_record)

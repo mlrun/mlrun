@@ -2836,12 +2836,10 @@ class SQLDB(DBInterface):
         self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
     ) -> None:
         """
-        On function-tag move to a new function, endpoints linked to the record currently holding the tag
-        would be left pointing to the wrong function.
-        Re-link the ones that were created under this function-tag to the new record that takes it.
-        Such endpoints are recognized by the obj_name of their tag, which is exactly
-        "<endpoint name>-<function name>-<function tag>" (see store_model_endpoint), so a longer
-        function tag that merely ends with this function tag does not match.
+        On function-tag move to a new function, this helper moves endpoints linked to the function-tag
+        from the current function to the new function.
+        Such endpoints are recognized by their tag's obj_name, which is in the format
+        "<endpoint name>-<function name>-<function tag>"
         """
         fn_tag_record = self._query(
             session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name

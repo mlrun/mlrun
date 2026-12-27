@@ -363,6 +363,26 @@ class TestModelEndpoint(TestDatabaseBase):
                 uids[function_tag]
             ]
 
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    @pytest.mark.parametrize("latest_only", [False, True])
+    def test_list_by_function_tag_only_returns_only_endpoints_of_that_function_tag(
+        self, creation_order: tuple[str, str], latest_only: bool
+    ) -> None:
+        """Listing by function tag without a function name must not return the endpoints of the other tag."""
+        uids = self._store_same_name_endpoints_on_shared_record(creation_order)
+
+        for function_tag in ("v1", "latest"):
+            endpoints = self._db.list_model_endpoints(
+                self._db_session,
+                project="project-1",
+                names=["ep"],
+                function_tag=function_tag,
+                latest_only=latest_only,
+            )
+            assert [endpoint.metadata.uid for endpoint in endpoints.endpoints] == [
+                uids[function_tag]
+            ]
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """A DB error while re-linking endpoints must roll the session back, so that the retry of
         store_function runs on a clean session."""

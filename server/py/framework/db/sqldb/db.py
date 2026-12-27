@@ -6245,15 +6245,25 @@ class SQLDB(DBInterface):
         Endpoints without such a tag (e.g. older instances, or endpoints stored before their function existed,
         which have no suffix) are kept, since they can only be matched through the function record.
         """
-        if not function_name or not function_tag:
+        if not function_tag:
             return query
-        suffix = SQLDB._get_mep_tag_obj_name_suffix(
-            function_name=function_name, function_tag=function_tag
-        )
+        if function_name:
+            expected_obj_name = ModelEndpoint.name.concat(
+                SQLDB._get_mep_tag_obj_name_suffix(
+                    function_name=function_name, function_tag=function_tag
+                )
+            )
+        else:
+            # without a function name, take it from the function record the query is joined with
+            expected_obj_name = (
+                ModelEndpoint.name.concat("-")
+                .concat(Function.name)
+                .concat(f"-{function_tag}")
+            )
         return query.filter(
             ~ModelEndpoint.tags.any(
                 and_(
-                    ModelEndpoint.Tag.obj_name != ModelEndpoint.name.concat(suffix),
+                    ModelEndpoint.Tag.obj_name != expected_obj_name,
                     ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
                 )
             )
@@ -6658,7 +6668,8 @@ class SQLDB(DBInterface):
             query = query.join(
                 ModelEndpoint.Tag, ModelEndpoint.id == ModelEndpoint.Tag.obj_id
             )
-            if not function_name:
+            if not (function_name or function_tag):
+                # Function is already joined by the function filters above
                 query = query.join(
                     Function,
                     ModelEndpoint.function_id == Function.id,

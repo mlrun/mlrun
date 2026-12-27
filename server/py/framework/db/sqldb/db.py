@@ -2862,9 +2862,14 @@ class SQLDB(DBInterface):
         ]
         if not endpoint_ids:
             return
-        session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
-            {ModelEndpoint.function_id: new_fn.id}, synchronize_session=False
-        )
+        try:
+            session.query(ModelEndpoint).filter(
+                ModelEndpoint.id.in_(endpoint_ids)
+            ).update({ModelEndpoint.function_id: new_fn.id}, synchronize_session=False)
+        except SQLAlchemyError:
+            # roll back so @retry_on_conflict retries on a clean session
+            session.rollback()
+            raise
 
     def list_functions(
         self,

@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import unittest.mock
 import uuid
 from datetime import datetime
 
 import pytest
+import sqlalchemy.exc
+import sqlalchemy.orm
 
 import mlrun
 import mlrun.common.schemas
@@ -260,6 +263,44 @@ class TestModelEndpoint(TestDatabaseBase):
                 function_tag="latest",
             )
             assert endpoint.spec.function_uri == f"project-1/function-1@{hash_key}"
+
+    def test_failed_endpoint_relink_rolls_back_session(self) -> None:
+        """A DB error while re-linking endpoints must roll the session back, so that the retry of
+        store_function runs on a clean session."""
+        self._store_function()
+        self._db.store_model_endpoint(
+            self._db_session,
+            mlrun.common.schemas.ModelEndpoint(
+                metadata={"name": "model-endpoint-1", "project": "project-1"},
+                spec={"function_name": "function-1", "function_tag": "latest"},
+                status={"monitoring_mode": "enabled"},
+            ),
+        )
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+
+        with (
+            unittest.mock.patch.object(
+                sqlalchemy.orm.Query,
+                "update",
+                side_effect=sqlalchemy.exc.OperationalError("update", {}, Exception()),
+            ),
+            unittest.mock.patch.object(
+                self._db_session, "rollback", wraps=self._db_session.rollback
+            ) as rollback,
+            pytest.raises(sqlalchemy.exc.OperationalError),
+        ):
+            self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                "latest",
+                versioned=True,
+            )
+
+        rollback.assert_called_once()
 
     def test_function_tag_move_ignores_tag_with_same_suffix(self) -> None:
         """Tags "v1" and "function-1-v1" of one function share a versioned record, and the endpoint tag object name

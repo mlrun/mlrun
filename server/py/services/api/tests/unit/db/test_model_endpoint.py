@@ -264,6 +264,105 @@ class TestModelEndpoint(TestDatabaseBase):
             )
             assert endpoint.spec.function_uri == f"project-1/function-1@{hash_key}"
 
+    def _store_same_name_endpoints_on_shared_record(
+        self, creation_order: tuple[str, str]
+    ) -> dict[str, str]:
+        """Store identical function content under "v1" and "latest", so both tags point at one versioned record,
+        then create an endpoint named "ep" under each tag in the given order. Returns the endpoint uid per tag."""
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        hash_keys = {
+            self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                tag,
+                versioned=True,
+            )
+            for tag in ("v1", "latest")
+        }
+        assert len(hash_keys) == 1, "tags are expected to share one function record"
+        return {
+            function_tag: self._db.store_model_endpoint(
+                self._db_session,
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": "ep", "project": "project-1"},
+                    spec={"function_name": "function-1", "function_tag": function_tag},
+                    status={"monitoring_mode": "enabled"},
+                ),
+            )
+            for function_tag in creation_order
+        }
+
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    def test_get_and_update_use_the_endpoint_of_the_requested_function_tag(
+        self, creation_order: tuple[str, str]
+    ) -> None:
+        uids = self._store_same_name_endpoints_on_shared_record(creation_order)
+
+        for function_tag in ("v1", "latest"):
+            endpoint = self._db.get_model_endpoint(
+                self._db_session,
+                name="ep",
+                project="project-1",
+                function_name="function-1",
+                function_tag=function_tag,
+            )
+            assert endpoint.metadata.uid == uids[function_tag]
+
+            updated_uid = self._db.update_model_endpoint(
+                self._db_session,
+                project="project-1",
+                name="ep",
+                attributes={"state": "ready"},
+                function_name="function-1",
+                function_tag=function_tag,
+            )
+            assert updated_uid == uids[function_tag]
+
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    def test_delete_removes_only_endpoints_of_the_requested_function_tag(
+        self, creation_order: tuple[str, str]
+    ) -> None:
+        uids = self._store_same_name_endpoints_on_shared_record(creation_order)
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_name="function-1",
+            function_tag="v1",
+            uid="*",
+        )
+
+        remaining = self._db.list_model_endpoints(
+            self._db_session, project="project-1", names=["ep"]
+        )
+        assert [endpoint.metadata.uid for endpoint in remaining.endpoints] == [
+            uids["latest"]
+        ]
+
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    def test_list_by_function_tag_returns_only_endpoints_of_that_function_tag(
+        self, creation_order: tuple[str, str]
+    ) -> None:
+        """The delete flow lists the endpoints by function tag to collect the uids whose monitoring data is cleaned."""
+        uids = self._store_same_name_endpoints_on_shared_record(creation_order)
+
+        for function_tag in ("v1", "latest"):
+            endpoints = self._db.list_model_endpoints(
+                self._db_session,
+                project="project-1",
+                names=["ep"],
+                function_name="function-1",
+                function_tag=function_tag,
+            )
+            assert [endpoint.metadata.uid for endpoint in endpoints.endpoints] == [
+                uids[function_tag]
+            ]
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """A DB error while re-linking endpoints must roll the session back, so that the retry of
         store_function runs on a clean session."""

@@ -6170,6 +6170,9 @@ class SQLDB(DBInterface):
         # Apply function tag filter (must join Function.tags first)
         if function_tag:
             query = query.join(Function.tags).filter(Function.Tag.name == function_tag)
+            query = self._exclude_endpoints_of_other_function_tags(
+                query, function_name=function_name, function_tag=function_tag
+            )
 
         # Apply latest tag filter
         query = query.join(cls.tags).filter(
@@ -6222,11 +6225,39 @@ class SQLDB(DBInterface):
         # Apply function tag filter
         if function_tag:
             query = query.join(Function.tags).filter(Function.Tag.name == function_tag)
+            query = self._exclude_endpoints_of_other_function_tags(
+                query, function_name=function_name, function_tag=function_tag
+            )
 
         if _get_query:
             return query
 
         return query.all()  # Return list instead of a single result
+
+    @staticmethod
+    def _exclude_endpoints_of_other_function_tags(
+        query: sqlalchemy.orm.Query,
+        function_name: str | None,
+        function_tag: str | None,
+    ) -> sqlalchemy.orm.Query:
+        """
+        Drop endpoints that were created under a different function tag by examining the endpoint tag obj_name.
+        Endpoints without such a tag (e.g. older instances, or endpoints stored before their function existed,
+        which have no suffix) are kept, since they can only be matched through the function record.
+        """
+        if not function_name or not function_tag:
+            return query
+        suffix = SQLDB._get_mep_tag_obj_name_suffix(
+            function_name=function_name, function_tag=function_tag
+        )
+        return query.filter(
+            ~ModelEndpoint.tags.any(
+                and_(
+                    ModelEndpoint.Tag.obj_name != ModelEndpoint.name.concat(suffix),
+                    ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
+                )
+            )
+        )
 
     def _get_run(
         self,
@@ -6604,6 +6635,9 @@ class SQLDB(DBInterface):
             if function_tag:
                 query = query.filter(
                     Function.tags.any(Function.Tag.name == function_tag)
+                )
+                query = self._exclude_endpoints_of_other_function_tags(
+                    query, function_name=function_name, function_tag=function_tag
                 )
 
         if model_name or model_tag:

@@ -383,6 +383,27 @@ class TestModelEndpoint(TestDatabaseBase):
                 uids[function_tag]
             ]
 
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    def test_latest_endpoints_dict_is_keyed_by_the_requested_function_tag(
+        self, creation_order: tuple[str, str]
+    ) -> None:
+        """The deploy flow reuses the uid of an existing endpoint (INPLACE) by looking up the key
+        "<project>-<function name>-<function tag>-<endpoint name>" of this dict."""
+        uids = self._store_same_name_endpoints_on_shared_record(creation_order)
+
+        for function_tag in ("v1", "latest"):
+            endpoints_dict = self._db.list_model_endpoints(
+                self._db_session,
+                project="project-1",
+                function_name="function-1",
+                function_tag=function_tag,
+                latest_only=True,
+                as_dict=True,
+            )
+            assert endpoints_dict == {
+                f"project-1-function-1-{function_tag}-ep": uids[function_tag]
+            }
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """A DB error while re-linking endpoints must roll the session back, so that the retry of
         store_function runs on a clean session."""

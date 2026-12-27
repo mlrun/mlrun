@@ -8954,11 +8954,12 @@ class SQLDB(DBInterface):
                     self._transform_model_endpoint_model_to_schema(mep_record)
                 )
             else:
+                # the requested function tag takes priority, since a function record may carry several tags
+                obj_tag = self._get_obj_tag_prioritizing_user_tag(
+                    mep_record.function.tags, desired_tag=function_tag
+                )
                 model_endpoints[
-                    (
-                        f"{mep_record.project}-{mep_record.function.name}-"
-                        f"{self._get_obj_tag_prioritizing_user_tag(mep_record.function.tags)}-{mep_record.name}"
-                    )
+                    f"{mep_record.project}-{mep_record.function.name}-{obj_tag}-{mep_record.name}"
                 ] = mep_record.uid
         return model_endpoints
 

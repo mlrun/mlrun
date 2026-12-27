@@ -44,9 +44,11 @@ class AuthVerifier(metaclass=mlrun.utils.singleton.Singleton):
         super().__init__()
         self._mlrun_prefix = mlrun.mlconf.httpdb.authorization.namespaces.mlrun
         self._mgmt_prefix = mlrun.mlconf.httpdb.authorization.namespaces.mgmt
+        self._common_prefix = mlrun.mlconf.httpdb.authorization.namespaces.common
         self._prefixes = {
             schemas.AuthorizationResourceNamespace.mlrun: self._mlrun_prefix,
             schemas.AuthorizationResourceNamespace.mgmt: self._mgmt_prefix,
+            schemas.AuthorizationResourceNamespace.common: self._common_prefix,
         }
         if mlrun.mlconf.httpdb.authorization.mode == "none":
             self._auth_provider = framework.utils.auth.providers.nop.Provider()

@@ -2846,6 +2846,9 @@ class SQLDB(DBInterface):
         ).one_or_none()
         if not fn_tag_record or fn_tag_record.obj_id in (None, new_fn.id):
             return
+        obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+            function_name=fn_name, function_tag=fn_tag
+        )
         endpoint_ids = [
             row.id
             for row in session.query(ModelEndpoint.id)
@@ -2854,7 +2857,7 @@ class SQLDB(DBInterface):
                 ModelEndpoint.function_id == fn_tag_record.obj_id,
                 ModelEndpoint.Tag.project == project,
                 ModelEndpoint.Tag.obj_name
-                == ModelEndpoint.name.concat(f"-{fn_name}-{fn_tag}"),
+                == ModelEndpoint.name.concat(obj_name_suffix),
             )
         ]
         if not endpoint_ids:
@@ -3704,7 +3707,7 @@ class SQLDB(DBInterface):
                 ]
             )
             if obj_name_suffix:
-                obj_name += f"-{obj_name_suffix}"
+                obj_name += obj_name_suffix
             query = self._query(
                 session, obj.Tag, name=name, project=project, obj_name=obj_name
             )
@@ -8625,7 +8628,9 @@ class SQLDB(DBInterface):
             project=project,
         )
         if function_record is not None:
-            obj_name_suffix = f"{function_record.name}-{function_tag}"
+            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+                function_name=function_record.name, function_tag=function_tag
+            )
         else:
             obj_name_suffix = None
         for model_endpoint in model_endpoints:
@@ -8660,7 +8665,9 @@ class SQLDB(DBInterface):
             project=model_endpoint.metadata.project,
         )
         if function_record is not None:
-            obj_name_suffix = f"{function_record.name}-{function_tag}"
+            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+                function_name=function_record.name, function_tag=function_tag
+            )
         else:
             obj_name_suffix = None
         mep = self._create_mep_record_to_store(model_endpoint, function_record)
@@ -8707,6 +8714,14 @@ class SQLDB(DBInterface):
                 return function_record
             except mlrun.errors.MLRunNotFoundError:
                 return None
+
+    @staticmethod
+    def _get_mep_tag_obj_name_suffix(function_name: str, function_tag: str) -> str:
+        """
+        The suffix that ties a model endpoint's tag to a function tag, including its leading "-".
+        The endpoint tag's obj_name is "<endpoint name>" + suffix.
+        """
+        return f"-{function_name}-{function_tag}"
 
     @staticmethod
     def _create_mep_record_to_store(

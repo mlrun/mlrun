@@ -554,6 +554,7 @@ default_config = {
             "namespaces": {
                 "mlrun": "",
                 "mgmt": "mgmt",
+                "common": "common",
             },
             "opa": {
                 "address": "",

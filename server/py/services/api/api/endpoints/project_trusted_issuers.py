@@ -162,4 +162,5 @@ async def _ensure_project_and_permissions(
         action,
         auth_info,
         raise_on_forbidden=raise_on_forbidden,
+        resource_namespace=mlrun.common.schemas.AuthorizationResourceNamespace.common,
     )

@@ -627,6 +627,13 @@ def test_allowed_project_owners_cache_clean_expired(
             mlrun.common.schemas.AuthorizationResourceNamespace.mlrun,
             f"/mlrun/projects/{TEST_PROJECT_NAME}",
         ),
+        (
+            "mlrun",
+            "mgmt",
+            mlrun.common.schemas.AuthorizationResourceTypes.trusted_issuer,
+            mlrun.common.schemas.AuthorizationResourceNamespace.common,
+            f"/common/mlrun/projects/{TEST_PROJECT_NAME}/trusted-issuers",
+        ),
     ],
 )
 def test_attach_resource_namespace(

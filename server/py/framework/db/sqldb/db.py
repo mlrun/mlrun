@@ -6258,32 +6258,49 @@ class SQLDB(DBInterface):
         function_tag: str | None,
     ) -> sqlalchemy.orm.Query:
         """
-        Drop endpoints that were created under a different function tag by examining the endpoint tag obj_name.
-        Endpoints without such a tag (e.g. older instances, or endpoints stored before their function existed,
-        which have no suffix) are kept, since they can only be matched through the function record.
+        Endpoints are linked to a function record, and tags can converge on one record, so filtering by
+        the tags of the function record alone also returns the endpoints created under another tag of that record.
+        Drop an endpoint that was created under a different function tag (according to its own tag's obj_name) when
+        the requested function tag has an endpoint of its own with the same name on that function record.
+        Otherwise the endpoint is kept, since it can only be matched through the function record, which is also the
+        case for endpoints without such a tag (e.g. older instances, or endpoints stored before their function
+        existed, which have no suffix).
         """
         if not function_tag:
             return query
-        if function_name:
-            expected_obj_name = ModelEndpoint.name.concat(
-                SQLDB._get_mep_tag_obj_name_suffix(
-                    function_name=function_name, function_tag=function_tag
+
+        def expected_obj_name(endpoint):
+            # the obj_name of the endpoint's tag when it was created under the requested function tag
+            if function_name:
+                return endpoint.name.concat(
+                    SQLDB._get_mep_tag_obj_name_suffix(
+                        function_name=function_name, function_tag=function_tag
+                    )
                 )
-            )
-        else:
             # without a function name, take it from the function record the query is joined with
-            expected_obj_name = (
-                ModelEndpoint.name.concat("-")
+            return (
+                endpoint.name.concat("-")
                 .concat(Function.name)
                 .concat(f"-{function_tag}")
             )
-        return query.filter(
-            ~ModelEndpoint.tags.any(
-                and_(
-                    ModelEndpoint.Tag.obj_name != expected_obj_name,
-                    ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
-                )
+
+        created_under_another_tag = ModelEndpoint.tags.any(
+            and_(
+                ModelEndpoint.Tag.obj_name != expected_obj_name(ModelEndpoint),
+                ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
             )
+        )
+        own_endpoint = sqlalchemy.orm.aliased(ModelEndpoint)
+        requested_tag_has_own_endpoint = sqlalchemy.exists().where(
+            own_endpoint.project == ModelEndpoint.project,
+            own_endpoint.name == ModelEndpoint.name,
+            own_endpoint.function_id == ModelEndpoint.function_id,
+            own_endpoint.tags.any(
+                ModelEndpoint.Tag.obj_name == expected_obj_name(own_endpoint)
+            ),
+        )
+        return query.filter(
+            ~and_(created_under_another_tag, requested_tag_has_own_endpoint)
         )
 
     def _get_run(

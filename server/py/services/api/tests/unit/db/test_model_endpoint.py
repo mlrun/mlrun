@@ -408,6 +408,67 @@ class TestModelEndpoint(TestDatabaseBase):
                 f"project-1-function-1-{function_tag}-ep": uids[function_tag]
             }
 
+    @pytest.mark.parametrize("endpoint_tag", ["v1", "latest"])
+    def test_get_update_and_list_fall_back_to_the_endpoint_of_another_tag_of_the_function_record(
+        self, endpoint_tag: str
+    ) -> None:
+        """When the requested function tag has no endpoint of its own, the endpoint of another tag that points to
+        the same function record is still found through the function record, as it was before the tag filter."""
+        uids = self._store_same_name_endpoints_on_shared_record((endpoint_tag,))
+        requested_tag = "latest" if endpoint_tag == "v1" else "v1"
+
+        endpoint = self._db.get_model_endpoint(
+            self._db_session,
+            name="ep",
+            project="project-1",
+            function_name="function-1",
+            function_tag=requested_tag,
+        )
+        assert endpoint.metadata.uid == uids[endpoint_tag]
+        assert (
+            self._db.update_model_endpoint(
+                self._db_session,
+                project="project-1",
+                name="ep",
+                attributes={"state": "ready"},
+                function_name="function-1",
+                function_tag=requested_tag,
+            )
+            == uids[endpoint_tag]
+        )
+        for function_name in ("function-1", None):
+            endpoints = self._db.list_model_endpoints(
+                self._db_session,
+                project="project-1",
+                names=["ep"],
+                function_name=function_name,
+                function_tag=requested_tag,
+            )
+            assert [endpoint.metadata.uid for endpoint in endpoints.endpoints] == [
+                uids[endpoint_tag]
+            ]
+
+    @pytest.mark.parametrize("endpoint_tag", ["v1", "latest"])
+    def test_delete_falls_back_to_the_endpoint_of_another_tag_of_the_function_record(
+        self, endpoint_tag: str
+    ) -> None:
+        self._store_same_name_endpoints_on_shared_record((endpoint_tag,))
+        requested_tag = "latest" if endpoint_tag == "v1" else "v1"
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_name="function-1",
+            function_tag=requested_tag,
+            uid="*",
+        )
+
+        remaining = self._db.list_model_endpoints(
+            self._db_session, project="project-1", names=["ep"]
+        )
+        assert remaining.endpoints == []
+
     def test_endpoint_relink_locks_the_function_tag_holder(self) -> None:
         """Concurrent stores of the same function tag must be serialized on the tag holder, otherwise a store that
         read the previous holder finds no endpoints left to move and then moves the tag, orphaning the endpoints."""

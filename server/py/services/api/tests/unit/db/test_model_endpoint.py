@@ -408,6 +408,40 @@ class TestModelEndpoint(TestDatabaseBase):
                 f"project-1-function-1-{function_tag}-ep": uids[function_tag]
             }
 
+    def test_endpoint_relink_locks_the_function_tag_holder(self) -> None:
+        """Concurrent stores of the same function tag must be serialized on the tag holder, otherwise a store that
+        read the previous holder finds no endpoints left to move and then moves the tag, orphaning the endpoints."""
+        self._store_function()
+        self._db.store_model_endpoint(
+            self._db_session,
+            mlrun.common.schemas.ModelEndpoint(
+                metadata={"name": "model-endpoint-1", "project": "project-1"},
+                spec={"function_name": "function-1", "function_tag": "latest"},
+                status={"monitoring_mode": "enabled"},
+            ),
+        )
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        function.spec.description = "changed"
+
+        with unittest.mock.patch.object(
+            sqlalchemy.orm.Query,
+            "with_for_update",
+            autospec=True,
+            side_effect=sqlalchemy.orm.Query.with_for_update,
+        ) as with_for_update:
+            self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                "latest",
+                versioned=True,
+            )
+
+        with_for_update.assert_called()
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """A DB error while re-linking endpoints must roll the session back, so that the retry of
         store_function runs on a clean session."""

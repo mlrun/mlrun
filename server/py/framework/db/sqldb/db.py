@@ -2841,9 +2841,16 @@ class SQLDB(DBInterface):
         Such endpoints are recognized by their tag's obj_name, which is in the format
         "<endpoint name>-<function name>-<function tag>"
         """
-        fn_tag_record = self._query(
-            session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
-        ).one_or_none()
+        # Lock the tag holder, so a concurrent move of the same tag waits for this one to commit and
+        # the endpoints are then selected by the up-to-date holder (otherwise they would be left behind)
+        fn_tag_record = (
+            self._query(
+                session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
+            )
+            .populate_existing()
+            .with_for_update()
+            .one_or_none()
+        )
         if not fn_tag_record or fn_tag_record.obj_id in (None, new_fn.id):
             return
         obj_name_suffix = self._get_mep_tag_obj_name_suffix(

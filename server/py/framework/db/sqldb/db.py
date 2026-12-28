@@ -6870,9 +6870,8 @@ class SQLDB(DBInterface):
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_NAME] = (
                 model_endpoint_record.function.name
             )
-            function_tag_list = model_endpoint_record.function.tags
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_TAG] = (
-                self._get_obj_tag_prioritizing_user_tag(function_tag_list)
+                self._get_mep_function_tag(model_endpoint_record)
             )
             model_endpoint_full_dict[ModelEndpointSchema.STATE] = (
                 model_endpoint_record.function.state
@@ -6890,6 +6889,29 @@ class SQLDB(DBInterface):
             model_endpoint_full_dict[ModelEndpointSchema.STATE] = "unknown"
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_URI] = None
         return model_endpoint_full_dict
+
+    def _get_mep_function_tag(self, model_endpoint_record: ModelEndpoint) -> str:
+        """
+        The function tag the endpoint was created under, taken from its own tag's obj_name
+        ("<endpoint name>-<function name>-<function tag>"), since the function record may carry several tags.
+        Endpoints without such a tag (e.g. older instances) fall back to the tags of the function record.
+        """
+        # the obj_name of the endpoint tag is "<endpoint name>" + suffix, and the suffix ends with the function tag
+        obj_name_prefix = (
+            model_endpoint_record.name
+            + self._get_mep_tag_obj_name_suffix(
+                function_name=model_endpoint_record.function.name, function_tag=""
+            )
+        )
+        for tag in model_endpoint_record.tags:
+            if (
+                tag.obj_name.startswith(obj_name_prefix)
+                and tag.obj_name != obj_name_prefix
+            ):
+                return tag.obj_name[len(obj_name_prefix) :]
+        return self._get_obj_tag_prioritizing_user_tag(
+            model_endpoint_record.function.tags
+        )
 
     @staticmethod
     def _get_obj_tag_prioritizing_user_tag(obj_tag_list, desired_tag=None) -> str:

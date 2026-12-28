@@ -311,6 +311,7 @@ class TestModelEndpoint(TestDatabaseBase):
                 function_tag=function_tag,
             )
             assert endpoint.metadata.uid == uids[function_tag]
+            assert endpoint.spec.function_tag == function_tag
 
             updated_uid = self._db.update_model_endpoint(
                 self._db_session,
@@ -361,6 +362,9 @@ class TestModelEndpoint(TestDatabaseBase):
             )
             assert [endpoint.metadata.uid for endpoint in endpoints.endpoints] == [
                 uids[function_tag]
+            ]
+            assert [endpoint.spec.function_tag for endpoint in endpoints.endpoints] == [
+                function_tag
             ]
 
     @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])

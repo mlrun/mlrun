@@ -2841,6 +2841,18 @@ class SQLDB(DBInterface):
         Such endpoints are recognized by their tag's obj_name, which is in the format
         "<endpoint name>-<function name>-<function tag>"
         """
+        try:
+            self._move_endpoints_to_function(
+                session, new_fn, project=project, fn_name=fn_name, fn_tag=fn_tag
+            )
+        except SQLAlchemyError:
+            # roll back so @retry_on_conflict retries on a clean session
+            session.rollback()
+            raise
+
+    def _move_endpoints_to_function(
+        self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
+    ) -> None:
         # Lock the tag holder, so a concurrent move of the same tag waits for this one to commit and
         # the endpoints are then selected by the up-to-date holder (otherwise they would be left behind)
         fn_tag_record = (
@@ -2869,14 +2881,9 @@ class SQLDB(DBInterface):
         ]
         if not endpoint_ids:
             return
-        try:
-            session.query(ModelEndpoint).filter(
-                ModelEndpoint.id.in_(endpoint_ids)
-            ).update({ModelEndpoint.function_id: new_fn.id}, synchronize_session=False)
-        except SQLAlchemyError:
-            # roll back so @retry_on_conflict retries on a clean session
-            session.rollback()
-            raise
+        session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
+            {ModelEndpoint.function_id: new_fn.id}, synchronize_session=False
+        )
 
     def list_functions(
         self,

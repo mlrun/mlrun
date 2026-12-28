@@ -442,6 +442,66 @@ class TestModelEndpoint(TestDatabaseBase):
 
         with_for_update.assert_called()
 
+    @pytest.mark.parametrize("failing_query", ["tag_holder", "endpoint_ids"])
+    def test_failed_endpoint_relink_select_rolls_back_session(
+        self, failing_query: str
+    ) -> None:
+        """A DB error in one of the selects of the re-link (not only in its update) must roll the session back,
+        since on PostgreSQL the transaction stays aborted and the retry of store_function would reuse it."""
+        self._store_function()
+        self._db.store_model_endpoint(
+            self._db_session,
+            mlrun.common.schemas.ModelEndpoint(
+                metadata={"name": "model-endpoint-1", "project": "project-1"},
+                spec={"function_name": "function-1", "function_tag": "latest"},
+                status={"monitoring_mode": "enabled"},
+            ),
+        )
+        function = self._generate_function(
+            function_name="function-1", project="project-1"
+        )
+        function.spec.description = "changed"
+        error = sqlalchemy.exc.OperationalError("select", {}, Exception())
+
+        original_one_or_none = sqlalchemy.orm.Query.one_or_none
+        original_iter = sqlalchemy.orm.Query.__iter__
+
+        def one_or_none(query):
+            if failing_query == "tag_holder" and query._for_update_arg is not None:
+                raise error
+            return original_one_or_none(query)
+
+        def iterate(query):
+            description = query.column_descriptions[0]
+            if (
+                failing_query == "endpoint_ids"
+                and description["entity"] is ModelEndpoint
+                and description["name"] == "id"
+            ):
+                raise error
+            return original_iter(query)
+
+        with (
+            unittest.mock.patch.object(
+                sqlalchemy.orm.Query, "one_or_none", one_or_none
+            ),
+            unittest.mock.patch.object(sqlalchemy.orm.Query, "__iter__", iterate),
+            unittest.mock.patch.object(
+                self._db_session, "rollback", wraps=self._db_session.rollback
+            ) as rollback,
+            pytest.raises(sqlalchemy.exc.OperationalError),
+        ):
+            self._db.store_function(
+                self._db_session,
+                function.to_dict(),
+                "function-1",
+                "project-1",
+                "latest",
+                versioned=True,
+            )
+
+        rollback.assert_called_once()
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """A DB error while re-linking endpoints must roll the session back, so that the retry of
         store_function runs on a clean session."""

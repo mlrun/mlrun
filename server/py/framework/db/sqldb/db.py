@@ -2808,6 +2808,9 @@ class SQLDB(DBInterface):
             function.setdefault("metadata", {})["name"] = name
         if function_node_selector := get_in(function, "spec.node_selector"):
             mlrun.k8s_utils.validate_node_selectors(function_node_selector)
+        # the tag holder is locked while re-linking the model endpoints, and the reads that follow must see what
+        # was committed by a concurrent store of the same function tag, so start a transaction that reads this way
+        self._commit_and_set_isolation_for_locking(session)
         fn = self._get_class_instance_by_uid(session, Function, name, project, uid)
         if not fn:
             fn = Function(

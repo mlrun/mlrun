@@ -21,6 +21,7 @@ import uuid
 
 import fastapi.concurrency
 import humanfriendly
+import requests.exceptions
 import sqlalchemy.orm
 
 import mlrun.common.constants as mlrun_constants
@@ -565,12 +566,19 @@ class Projects(
         # verify project can be deleted in nuclio
         if mlrun.mlconf.nuclio_dashboard_url:
             nuclio_client = framework.utils.clients.nuclio.Client()
-            nuclio_client.delete_project(
-                session,
-                project,
-                deletion_strategy=mlrun.common.schemas.DeletionStrategy.check,
-                auth_info=auth_info,
-            )
+            try:
+                nuclio_client.delete_project(
+                    session,
+                    project,
+                    deletion_strategy=mlrun.common.schemas.DeletionStrategy.check,
+                    auth_info=auth_info,
+                )
+            except requests.exceptions.ConnectionError as exc:
+                logger.warning(
+                    "Could not reach Nuclio during the project deletion check",
+                    project=project,
+                    exc=mlrun.errors.err_to_str(exc),
+                )
 
     @staticmethod
     def _failed_statuses():

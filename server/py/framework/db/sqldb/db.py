@@ -6290,14 +6290,16 @@ class SQLDB(DBInterface):
                 ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
             )
         )
+        # looked up through the unique (project, name, obj_name) index of the endpoint tags, instead of scanning
+        # the endpoints table for every candidate endpoint
         own_endpoint = sqlalchemy.orm.aliased(ModelEndpoint)
+        own_endpoint_tag = sqlalchemy.orm.aliased(ModelEndpoint.Tag)
         requested_tag_has_own_endpoint = sqlalchemy.exists().where(
-            own_endpoint.project == ModelEndpoint.project,
-            own_endpoint.name == ModelEndpoint.name,
+            own_endpoint_tag.project == ModelEndpoint.project,
+            own_endpoint_tag.name == mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
+            own_endpoint_tag.obj_name == expected_obj_name(ModelEndpoint),
+            own_endpoint.id == own_endpoint_tag.obj_id,
             own_endpoint.function_id == ModelEndpoint.function_id,
-            own_endpoint.tags.any(
-                ModelEndpoint.Tag.obj_name == expected_obj_name(own_endpoint)
-            ),
         )
         return query.filter(
             ~and_(created_under_another_tag, requested_tag_has_own_endpoint)

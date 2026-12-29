@@ -6180,9 +6180,13 @@ class SQLDB(DBInterface):
             .filter(cls.project == project, cls.name == name)
         )
 
-        # Apply function name filter (must join Function first)
+        # both function filters apply to the function record the endpoint is linked to
+        if function_name or function_tag:
+            query = query.join(Function, ModelEndpoint.function_id == Function.id)
+
+        # Apply function name filter
         if function_name:
-            query = query.join(Function).filter(Function.name == function_name)
+            query = query.filter(Function.name == function_name)
 
         # Apply function tag filter (must join Function.tags first)
         if function_tag:
@@ -6235,9 +6239,13 @@ class SQLDB(DBInterface):
             .filter(cls.project == project, cls.name == name)
         )
 
-        # Apply function name filter (must join Function table first)
+        # both function filters apply to the function record the endpoint is linked to
+        if function_name or function_tag:
+            query = query.join(Function, ModelEndpoint.function_id == Function.id)
+
+        # Apply function name filter
         if function_name:
-            query = query.join(Function).filter(Function.name == function_name)
+            query = query.filter(Function.name == function_name)
 
         # Apply function tag filter
         if function_tag:

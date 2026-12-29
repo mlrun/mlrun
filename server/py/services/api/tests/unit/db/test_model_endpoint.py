@@ -470,6 +470,54 @@ class TestModelEndpoint(TestDatabaseBase):
                 uids[endpoint_tag]
             ]
 
+    def test_delete_by_function_tag_only_keeps_endpoints_of_other_function_tags(
+        self,
+    ) -> None:
+        """Without a function name, the function tag must still be matched against the function each endpoint is
+        linked to, and not against any function in the DB that carries the tag."""
+        shared_record_uids = self._store_same_name_endpoints_on_shared_record(
+            ("v1", "latest")
+        )
+        uids = {}
+        for function_name, function_tag in (
+            ("function-2", "v1"),
+            ("function-3", "latest"),
+        ):
+            self._db.store_function(
+                self._db_session,
+                self._generate_function(
+                    function_name=function_name, project="project-1"
+                ).to_dict(),
+                function_name,
+                "project-1",
+                function_tag,
+                versioned=True,
+            )
+            uids[function_name] = self._db.store_model_endpoint(
+                self._db_session,
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": "ep", "project": "project-1"},
+                    spec={"function_name": function_name, "function_tag": function_tag},
+                    status={"monitoring_mode": "enabled"},
+                ),
+            )
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_tag="v1",
+            uid="*",
+        )
+
+        remaining = self._db.list_model_endpoints(
+            self._db_session, project="project-1", names=["ep"]
+        )
+        assert {endpoint.metadata.uid for endpoint in remaining.endpoints} == {
+            shared_record_uids["latest"],
+            uids["function-3"],
+        }
+
     @pytest.mark.parametrize("endpoint_tag", ["v1", "latest"])
     def test_delete_falls_back_to_the_endpoint_of_another_tag_of_the_function_record(
         self, endpoint_tag: str

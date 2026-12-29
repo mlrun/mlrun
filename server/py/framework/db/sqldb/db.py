@@ -6307,6 +6307,8 @@ class SQLDB(DBInterface):
             own_endpoint_tag.name == mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
             own_endpoint_tag.obj_name == expected_obj_name(ModelEndpoint),
             own_endpoint.id == own_endpoint_tag.obj_id,
+            # different endpoint names and function tags can add up to the same obj_name
+            own_endpoint.name == ModelEndpoint.name,
             own_endpoint.function_id == ModelEndpoint.function_id,
         )
         return query.filter(

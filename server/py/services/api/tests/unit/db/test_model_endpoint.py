@@ -409,6 +409,28 @@ class TestModelEndpoint(TestDatabaseBase):
             }
 
     @pytest.mark.parametrize("endpoint_tag", ["v1", "latest"])
+    def test_latest_endpoints_dict_keys_a_fallback_endpoint_by_its_own_function_tag(
+        self, endpoint_tag: str
+    ) -> None:
+        """An endpoint found through the function record of another tag must not be keyed by the requested tag,
+        otherwise an INPLACE deploy of the requested tag would reuse an endpoint that belongs to another tag."""
+        uids = self._store_same_name_endpoints_on_shared_record((endpoint_tag,))
+        requested_tag = "latest" if endpoint_tag == "v1" else "v1"
+
+        endpoints_dict = self._db.list_model_endpoints(
+            self._db_session,
+            project="project-1",
+            function_name="function-1",
+            function_tag=requested_tag,
+            latest_only=True,
+            as_dict=True,
+        )
+
+        assert endpoints_dict == {
+            f"project-1-function-1-{endpoint_tag}-ep": uids[endpoint_tag]
+        }
+
+    @pytest.mark.parametrize("endpoint_tag", ["v1", "latest"])
     def test_get_update_and_list_fall_back_to_the_endpoint_of_another_tag_of_the_function_record(
         self, endpoint_tag: str
     ) -> None:

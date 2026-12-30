@@ -2808,6 +2808,9 @@ class SQLDB(DBInterface):
             function.setdefault("metadata", {})["name"] = name
         if function_node_selector := get_in(function, "spec.node_selector"):
             mlrun.k8s_utils.validate_node_selectors(function_node_selector)
+        # the tag holder is locked while re-linking the model endpoints, and the reads that follow must see what
+        # was committed by a concurrent store of the same function tag, so start a transaction that reads this way
+        self._commit_and_set_isolation_for_locking(session)
         fn = self._get_class_instance_by_uid(session, Function, name, project, uid)
         if not fn:
             fn = Function(
@@ -2826,8 +2829,64 @@ class SQLDB(DBInterface):
         # flush the function and let tag_objects_v2 commit it together with its
         # tag, so a concurrent reader never sees it without its "latest" tag
         self._flush(session, [fn])
+        self._move_model_endpoints_with_function_tag(
+            session, fn, project=project, fn_name=name, fn_tag=tag
+        )
         self.tag_objects_v2(session, [fn], project, tag)
         return hash_key
+
+    def _move_model_endpoints_with_function_tag(
+        self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
+    ) -> None:
+        """
+        On function-tag move to a new function, this helper moves endpoints linked to the function-tag
+        from the current function to the new function.
+        Such endpoints are recognized by their tag's obj_name, which is in the format
+        "<endpoint name>-<function name>-<function tag>"
+        """
+        try:
+            self._move_endpoints_to_function(
+                session, new_fn, project=project, fn_name=fn_name, fn_tag=fn_tag
+            )
+        except SQLAlchemyError:
+            # roll back so @retry_on_conflict retries on a clean session
+            session.rollback()
+            raise
+
+    def _move_endpoints_to_function(
+        self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
+    ) -> None:
+        # Lock the tag holder, so a concurrent move of the same tag waits for this one to commit and
+        # the endpoints are then selected by the up-to-date holder (otherwise they would be left behind)
+        fn_tag_record = (
+            self._query(
+                session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
+            )
+            .populate_existing()
+            .with_for_update()
+            .one_or_none()
+        )
+        if not fn_tag_record or fn_tag_record.obj_id in (None, new_fn.id):
+            return
+        obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+            function_name=fn_name, function_tag=fn_tag
+        )
+        endpoint_ids = [
+            row.id
+            for row in session.query(ModelEndpoint.id)
+            .join(ModelEndpoint.Tag, ModelEndpoint.Tag.obj_id == ModelEndpoint.id)
+            .filter(
+                ModelEndpoint.function_id == fn_tag_record.obj_id,
+                ModelEndpoint.Tag.project == project,
+                ModelEndpoint.Tag.obj_name
+                == ModelEndpoint.name.concat(obj_name_suffix),
+            )
+        ]
+        if not endpoint_ids:
+            return
+        session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
+            {ModelEndpoint.function_id: new_fn.id}, synchronize_session=False
+        )
 
     def list_functions(
         self,
@@ -3670,7 +3729,7 @@ class SQLDB(DBInterface):
                 ]
             )
             if obj_name_suffix:
-                obj_name += f"-{obj_name_suffix}"
+                obj_name += obj_name_suffix
             query = self._query(
                 session, obj.Tag, name=name, project=project, obj_name=obj_name
             )
@@ -6121,13 +6180,20 @@ class SQLDB(DBInterface):
             .filter(cls.project == project, cls.name == name)
         )
 
-        # Apply function name filter (must join Function first)
+        # both function filters apply to the function record the endpoint is linked to
+        if function_name or function_tag:
+            query = query.join(Function, ModelEndpoint.function_id == Function.id)
+
+        # Apply function name filter
         if function_name:
-            query = query.join(Function).filter(Function.name == function_name)
+            query = query.filter(Function.name == function_name)
 
         # Apply function tag filter (must join Function.tags first)
         if function_tag:
             query = query.join(Function.tags).filter(Function.Tag.name == function_tag)
+            query = self._exclude_endpoints_of_other_function_tags(
+                query, function_name=function_name, function_tag=function_tag
+            )
 
         # Apply latest tag filter
         query = query.join(cls.tags).filter(
@@ -6173,18 +6239,81 @@ class SQLDB(DBInterface):
             .filter(cls.project == project, cls.name == name)
         )
 
-        # Apply function name filter (must join Function table first)
+        # both function filters apply to the function record the endpoint is linked to
+        if function_name or function_tag:
+            query = query.join(Function, ModelEndpoint.function_id == Function.id)
+
+        # Apply function name filter
         if function_name:
-            query = query.join(Function).filter(Function.name == function_name)
+            query = query.filter(Function.name == function_name)
 
         # Apply function tag filter
         if function_tag:
             query = query.join(Function.tags).filter(Function.Tag.name == function_tag)
+            query = self._exclude_endpoints_of_other_function_tags(
+                query, function_name=function_name, function_tag=function_tag
+            )
 
         if _get_query:
             return query
 
         return query.all()  # Return list instead of a single result
+
+    @staticmethod
+    def _exclude_endpoints_of_other_function_tags(
+        query: sqlalchemy.orm.Query,
+        function_name: str | None,
+        function_tag: str | None,
+    ) -> sqlalchemy.orm.Query:
+        """
+        Endpoints are linked to a function record, and tags can converge on one record, so filtering by
+        the tags of the function record alone also returns the endpoints created under another tag of that record.
+        Drop an endpoint that was created under a different function tag (according to its own tag's obj_name) when
+        the requested function tag has an endpoint of its own with the same name on that function record.
+        Otherwise the endpoint is kept, since it can only be matched through the function record, which is also the
+        case for endpoints without such a tag (e.g. older instances, or endpoints stored before their function
+        existed, which have no suffix).
+        """
+        if not function_tag:
+            return query
+
+        def expected_obj_name(endpoint):
+            # the obj_name of the endpoint's tag when it was created under the requested function tag
+            if function_name:
+                return endpoint.name.concat(
+                    SQLDB._get_mep_tag_obj_name_suffix(
+                        function_name=function_name, function_tag=function_tag
+                    )
+                )
+            # without a function name, take it from the function record the query is joined with
+            return (
+                endpoint.name.concat("-")
+                .concat(Function.name)
+                .concat(f"-{function_tag}")
+            )
+
+        created_under_another_tag = ModelEndpoint.tags.any(
+            and_(
+                ModelEndpoint.Tag.obj_name != expected_obj_name(ModelEndpoint),
+                ModelEndpoint.Tag.obj_name != ModelEndpoint.name,
+            )
+        )
+        # looked up through the unique (project, name, obj_name) index of the endpoint tags, instead of scanning
+        # the endpoints table for every candidate endpoint
+        own_endpoint = sqlalchemy.orm.aliased(ModelEndpoint)
+        own_endpoint_tag = sqlalchemy.orm.aliased(ModelEndpoint.Tag)
+        requested_tag_has_own_endpoint = sqlalchemy.exists().where(
+            own_endpoint_tag.project == ModelEndpoint.project,
+            own_endpoint_tag.name == mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
+            own_endpoint_tag.obj_name == expected_obj_name(ModelEndpoint),
+            own_endpoint.id == own_endpoint_tag.obj_id,
+            # different endpoint names and function tags can add up to the same obj_name
+            own_endpoint.name == ModelEndpoint.name,
+            own_endpoint.function_id == ModelEndpoint.function_id,
+        )
+        return query.filter(
+            ~and_(created_under_another_tag, requested_tag_has_own_endpoint)
+        )
 
     def _get_run(
         self,
@@ -6563,6 +6692,9 @@ class SQLDB(DBInterface):
                 query = query.filter(
                     Function.tags.any(Function.Tag.name == function_tag)
                 )
+                query = self._exclude_endpoints_of_other_function_tags(
+                    query, function_name=function_name, function_tag=function_tag
+                )
 
         if model_name or model_tag:
             query = query.join(ArtifactV2, ModelEndpoint.model_id == ArtifactV2.id)
@@ -6582,7 +6714,8 @@ class SQLDB(DBInterface):
             query = query.join(
                 ModelEndpoint.Tag, ModelEndpoint.id == ModelEndpoint.Tag.obj_id
             )
-            if not function_name:
+            if not (function_name or function_tag):
+                # Function is already joined by the function filters above
                 query = query.join(
                     Function,
                     ModelEndpoint.function_id == Function.id,
@@ -6783,9 +6916,8 @@ class SQLDB(DBInterface):
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_NAME] = (
                 model_endpoint_record.function.name
             )
-            function_tag_list = model_endpoint_record.function.tags
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_TAG] = (
-                self._get_obj_tag_prioritizing_user_tag(function_tag_list)
+                self._get_mep_function_tag(model_endpoint_record)
             )
             model_endpoint_full_dict[ModelEndpointSchema.STATE] = (
                 model_endpoint_record.function.state
@@ -6803,6 +6935,29 @@ class SQLDB(DBInterface):
             model_endpoint_full_dict[ModelEndpointSchema.STATE] = "unknown"
             model_endpoint_full_dict[ModelEndpointSchema.FUNCTION_URI] = None
         return model_endpoint_full_dict
+
+    def _get_mep_function_tag(self, model_endpoint_record: ModelEndpoint) -> str:
+        """
+        The function tag the endpoint was created under, taken from its own tag's obj_name
+        ("<endpoint name>-<function name>-<function tag>"), since the function record may carry several tags.
+        Endpoints without such a tag (e.g. older instances) fall back to the tags of the function record.
+        """
+        # the obj_name of the endpoint tag is "<endpoint name>" + suffix, and the suffix ends with the function tag
+        obj_name_prefix = (
+            model_endpoint_record.name
+            + self._get_mep_tag_obj_name_suffix(
+                function_name=model_endpoint_record.function.name, function_tag=""
+            )
+        )
+        for tag in model_endpoint_record.tags:
+            if (
+                tag.obj_name.startswith(obj_name_prefix)
+                and tag.obj_name != obj_name_prefix
+            ):
+                return tag.obj_name[len(obj_name_prefix) :]
+        return self._get_obj_tag_prioritizing_user_tag(
+            model_endpoint_record.function.tags
+        )
 
     @staticmethod
     def _get_obj_tag_prioritizing_user_tag(obj_tag_list, desired_tag=None) -> str:
@@ -8583,6 +8738,7 @@ class SQLDB(DBInterface):
         project: str,
     ) -> None:
         meps = []
+        function_tag = function_tag or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
         function_record = self._get_mep_function(
             session=session,
             function_name=function_name,
@@ -8590,7 +8746,9 @@ class SQLDB(DBInterface):
             project=project,
         )
         if function_record is not None:
-            obj_name_suffix = f"{function_record.name}-{function_tag}"
+            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+                function_name=function_record.name, function_tag=function_tag
+            )
         else:
             obj_name_suffix = None
         for model_endpoint in model_endpoints:
@@ -8614,15 +8772,19 @@ class SQLDB(DBInterface):
         session,
         model_endpoint: mlrun.common.schemas.ModelEndpoint,
     ) -> str:
+        function_tag = (
+            model_endpoint.spec.function_tag
+            or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
+        )
         function_record = self._get_mep_function(
             session=session,
             function_name=model_endpoint.spec.function_name,
-            function_tag=model_endpoint.spec.function_tag,
+            function_tag=function_tag,
             project=model_endpoint.metadata.project,
         )
         if function_record is not None:
-            obj_name_suffix = (
-                f"{function_record.name}-{model_endpoint.spec.function_tag}"
+            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+                function_name=function_record.name, function_tag=function_tag
             )
         else:
             obj_name_suffix = None
@@ -8670,6 +8832,14 @@ class SQLDB(DBInterface):
                 return function_record
             except mlrun.errors.MLRunNotFoundError:
                 return None
+
+    @staticmethod
+    def _get_mep_tag_obj_name_suffix(function_name: str, function_tag: str) -> str:
+        """
+        The suffix that ties a model endpoint's tag to a function tag, including its leading "-".
+        The endpoint tag's obj_name is "<endpoint name>" + suffix.
+        """
+        return f"-{function_name}-{function_tag}"
 
     @staticmethod
     def _create_mep_record_to_store(
@@ -8852,11 +9022,11 @@ class SQLDB(DBInterface):
                     self._transform_model_endpoint_model_to_schema(mep_record)
                 )
             else:
+                # keyed by the tag the endpoint was created under, since a function record may carry several tags
+                # and an endpoint found through another tag's record must not be reused by this tag's deploy
+                obj_tag = self._get_mep_function_tag(mep_record)
                 model_endpoints[
-                    (
-                        f"{mep_record.project}-{mep_record.function.name}-"
-                        f"{self._get_obj_tag_prioritizing_user_tag(mep_record.function.tags)}-{mep_record.name}"
-                    )
+                    f"{mep_record.project}-{mep_record.function.name}-{obj_tag}-{mep_record.name}"
                 ] = mep_record.uid
         return model_endpoints
 

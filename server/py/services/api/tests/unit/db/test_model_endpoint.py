@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import unittest.mock
 import uuid
 from datetime import datetime
 
 import pytest
+import sqlalchemy.exc
+import sqlalchemy.orm
 
 import mlrun
 import mlrun.common.schemas
@@ -73,6 +76,225 @@ class TestModelEndpoint(TestDatabaseBase):
             project="project-1",
             uid=uid,
         )
+
+    def _store_versioned_function(
+        self, tag: str, description: str = "", name: str = "function-1"
+    ) -> str:
+        function = self._generate_function(function_name=name, project="project-1")
+        function.spec.description = description
+        return self._db.store_function(
+            self._db_session,
+            function.to_dict(),
+            name,
+            "project-1",
+            tag,
+            versioned=True,
+        )
+
+    def _store_endpoint(
+        self, name: str, function_tag: str | None, function_name: str = "function-1"
+    ) -> str:
+        return self._db.store_model_endpoint(
+            self._db_session,
+            mlrun.common.schemas.ModelEndpoint(
+                metadata={"name": name, "project": "project-1"},
+                spec={"function_name": function_name, "function_tag": function_tag},
+                status={"monitoring_mode": "enabled"},
+            ),
+        )
+
+    def _get_endpoint(self, name: str, function_tag: str):
+        return self._db.get_model_endpoint(
+            self._db_session,
+            name=name,
+            project="project-1",
+            function_name="function-1",
+            function_tag=function_tag,
+        )
+
+    def _list_endpoint_uids(self, name: str = "ep", **filters) -> set[str]:
+        endpoints = self._db.list_model_endpoints(
+            self._db_session, project="project-1", names=[name], **filters
+        ).endpoints
+        return {endpoint.metadata.uid for endpoint in endpoints}
+
+    def _assert_endpoint_of_function_tag(
+        self, function_tag: str, expected_uid: str, expected_tag: str
+    ) -> None:
+        """Check that all the lookups of endpoint "ep" by the function tag find only the expected endpoint."""
+        endpoint = self._get_endpoint("ep", function_tag)
+        assert endpoint.metadata.uid == expected_uid
+        assert endpoint.spec.function_tag == expected_tag
+        assert expected_uid == self._db.update_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            attributes={"state": "ready"},
+            function_name="function-1",
+            function_tag=function_tag,
+        )
+        for filters in (
+            {"function_name": "function-1"},
+            {},
+            {"latest_only": True},
+        ):
+            assert self._list_endpoint_uids(function_tag=function_tag, **filters) == {
+                expected_uid
+            }
+        # the deploy flow reuses endpoint uids (INPLACE) by this key, so it must hold the endpoint's own function tag
+        assert self._db.list_model_endpoints(
+            self._db_session,
+            project="project-1",
+            names=["ep"],
+            function_name="function-1",
+            function_tag=function_tag,
+            latest_only=True,
+            as_dict=True,
+        ) == {f"project-1-function-1-{expected_tag}-ep": expected_uid}
+
+    def test_latest_link_survives_redeploy(self) -> None:
+        """Each deployment stores the function unversioned when it starts and versioned when it becomes ready, so the
+        "latest" tag moves between records, and the endpoints must follow it."""
+        self._store_function()
+        uid = self._store_endpoint("ep", "latest")
+
+        for description in ("first deploy", "second deploy"):
+            self._store_function()
+            assert self._get_endpoint("ep", "latest").metadata.uid == uid
+
+            hash_key = self._store_versioned_function("latest", description)
+            endpoint = self._get_endpoint("ep", "latest")
+            assert endpoint.metadata.uid == uid
+            assert endpoint.spec.function_tag == "latest"
+            assert endpoint.spec.function_uri == f"project-1/function-1@{hash_key}"
+
+    # the endpoint tag object names of both "v1" and "function-1-v1" end with "-function-1-v1"
+    @pytest.mark.parametrize("other_tag", ["latest", "function-1-v1"])
+    def test_function_tag_move_relinks_only_endpoints_of_that_tag(
+        self, other_tag: str
+    ) -> None:
+        shared_hash = self._store_versioned_function("v1")
+        assert self._store_versioned_function(other_tag) == shared_hash
+        self._store_endpoint("ep-v1", "v1")
+        self._store_endpoint("ep-other", other_tag)
+
+        new_hash = self._store_versioned_function("v1", "changed")
+
+        for name, tag, hash_key in (
+            ("ep-v1", "v1", new_hash),
+            ("ep-other", other_tag, shared_hash),
+        ):
+            assert self._get_endpoint(name, tag).spec.function_uri == (
+                f"project-1/function-1@{hash_key}"
+            )
+
+    @pytest.mark.parametrize("function_tag", [None, ""])
+    def test_endpoint_without_function_tag_follows_latest(
+        self, function_tag: str | None
+    ) -> None:
+        self._store_function()
+        self._store_endpoint("ep-single", function_tag)
+        self._db.store_model_endpoints(
+            self._db_session,
+            [
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": "ep-batch", "project": "project-1"},
+                    spec={"function_name": "function-1"},
+                    status={"monitoring_mode": "enabled"},
+                )
+            ],
+            function_name="function-1",
+            function_tag=function_tag,
+            project="project-1",
+        )
+
+        hash_key = self._store_versioned_function("latest")
+
+        for name in ("ep-single", "ep-batch"):
+            assert self._get_endpoint(name, "latest").spec.function_uri == (
+                f"project-1/function-1@{hash_key}"
+            )
+
+    @pytest.mark.parametrize("creation_order", [("v1", "latest"), ("latest", "v1")])
+    def test_lookup_by_function_tag_on_shared_function_record(
+        self, creation_order: tuple[str, str]
+    ) -> None:
+        """Identical content under two tags shares one function record, and each tag must find its own endpoint."""
+        assert len({self._store_versioned_function(tag) for tag in creation_order}) == 1
+        uids = {tag: self._store_endpoint("ep", tag) for tag in creation_order}
+
+        for tag, uid in uids.items():
+            self._assert_endpoint_of_function_tag(tag, uid, expected_tag=tag)
+
+    @pytest.mark.parametrize("requested_tag", ["v1", "function-1-v1"])
+    def test_lookup_by_function_tag_falls_back_to_endpoint_of_shared_function_record(
+        self, requested_tag: str
+    ) -> None:
+        """A tag without an endpoint of its own finds the endpoint of another tag of the same function record."""
+        for tag in ("latest", "v1", "function-1-v1"):
+            self._store_versioned_function(tag)
+        uid = self._store_endpoint("ep", "latest")
+        # has the tag object name that "ep" would have under "function-1-v1", and must not be taken for it
+        self._store_endpoint("ep-function-1", "v1")
+
+        self._assert_endpoint_of_function_tag(requested_tag, uid, expected_tag="latest")
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_name="function-1",
+            function_tag=requested_tag,
+            uid="*",
+        )
+        assert self._list_endpoint_uids() == set()
+
+    @pytest.mark.parametrize("function_name", ["function-1", None])
+    def test_delete_by_function_tag_keeps_other_endpoints(
+        self, function_name: str | None
+    ) -> None:
+        uids = {}
+        for name, tag in (
+            ("function-1", "v1"),
+            ("function-1", "latest"),
+            ("function-2", "v1"),
+            ("function-3", "latest"),
+        ):
+            self._store_versioned_function(tag, name=name)
+            uids[name, tag] = self._store_endpoint("ep", tag, function_name=name)
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_name=function_name,
+            function_tag="v1",
+            uid="*",
+        )
+
+        assert self._list_endpoint_uids() == {
+            uid
+            for (name, tag), uid in uids.items()
+            if tag != "v1" or (function_name and name != function_name)
+        }
+
+    def test_failed_endpoint_relink_rolls_back_session(self) -> None:
+        """The retry of store_function must run on a clean session."""
+        self._store_function()
+        with (
+            unittest.mock.patch.object(
+                self._db,
+                "_move_endpoints_to_function",
+                side_effect=sqlalchemy.exc.OperationalError("", {}, Exception()),
+            ),
+            unittest.mock.patch.object(
+                self._db_session, "rollback", wraps=self._db_session.rollback
+            ) as rollback,
+            pytest.raises(sqlalchemy.exc.OperationalError),
+        ):
+            self._store_versioned_function("latest")
+
+        rollback.assert_called_once()
 
     def test_sanity(self) -> None:
         uids = []

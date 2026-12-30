@@ -6249,7 +6249,7 @@ class SQLDB(DBInterface):
 
         # Apply function tag filter
         if function_tag:
-            query = query.join(Function.tags).filter(Function.Tag.name == function_tag)
+            query = query.filter(self._get_mep_function_tag_filter(function_tag))
             query = self._exclude_endpoints_of_other_function_tags(
                 query, function_name=function_name, function_tag=function_tag
             )
@@ -6258,6 +6258,24 @@ class SQLDB(DBInterface):
             return query
 
         return query.all()  # Return list instead of a single result
+
+    @staticmethod
+    def _get_mep_function_tag_filter(function_tag: str):
+        """
+        Match the endpoints linked to the function record that holds the function tag, and the archived endpoints
+        created under that function tag.
+        An archived endpoint has no endpoint tag, so it is not re-linked when the function tag moves to another
+        function record. A redeploy leaves it on the "unversioned-<function tag>" record, whose uid tells the function
+        tag it belongs to even though the function tag itself is no longer there.
+        The query must already be joined with the function record of the endpoint.
+        """
+        return or_(
+            Function.tags.any(Function.Tag.name == function_tag),
+            and_(
+                Function.uid == f"{unversioned_tagged_object_uid_prefix}{function_tag}",
+                ~ModelEndpoint.tags.any(),
+            ),
+        )
 
     @staticmethod
     def _exclude_endpoints_of_other_function_tags(
@@ -6689,9 +6707,7 @@ class SQLDB(DBInterface):
             if function_name:
                 query = query.filter(Function.name == function_name)
             if function_tag:
-                query = query.filter(
-                    Function.tags.any(Function.Tag.name == function_tag)
-                )
+                query = query.filter(self._get_mep_function_tag_filter(function_tag))
                 query = self._exclude_endpoints_of_other_function_tags(
                     query, function_name=function_name, function_tag=function_tag
                 )

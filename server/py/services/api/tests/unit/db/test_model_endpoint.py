@@ -278,6 +278,62 @@ class TestModelEndpoint(TestDatabaseBase):
             if tag != "v1" or (function_name and name != function_name)
         }
 
+    def _deploy_with_archive(self, function_tag: str, description: str = "") -> str:
+        """Store the function unversioned when the deployment starts, create a new endpoint "ep" (which archives the
+        previous one), and store the function versioned when the deployment becomes ready."""
+        self._store_function(tag=function_tag)
+        uid = self._store_endpoint("ep", function_tag)
+        self._store_versioned_function(function_tag, description)
+        return uid
+
+    @pytest.mark.parametrize("function_name", ["function-1", None])
+    @pytest.mark.parametrize("function_tag", ["latest", "v1"])
+    def test_archived_endpoints_are_found_by_function_tag(
+        self, function_tag: str, function_name: str | None
+    ) -> None:
+        """Archived endpoints have no endpoint tag, so they stay on the unversioned function record when the function
+        tag moves to the versioned one, and must still be listed and deleted by the function tag."""
+        uids = [
+            self._deploy_with_archive(function_tag, description=f"deploy {i}")
+            for i in range(3)
+        ]
+        filters = {"function_name": function_name, "function_tag": function_tag}
+
+        assert self._list_endpoint_uids(**filters) == set(uids)
+        assert self._list_endpoint_uids(latest_only=True, **filters) == {uids[-1]}
+        assert self._get_endpoint("ep", function_tag).metadata.uid == uids[-1]
+
+        self._db.delete_model_endpoint(
+            self._db_session, project="project-1", name="ep", uid="*", **filters
+        )
+        assert self._list_endpoint_uids() == set()
+
+    @pytest.mark.parametrize("deploy_order", [("v1", "latest"), ("latest", "v1")])
+    def test_archived_endpoints_of_other_function_tag_are_kept(
+        self, deploy_order: tuple[str, str]
+    ) -> None:
+        """Both function tags end up on one versioned function record, and each must find only its own endpoints,
+        including the archived ones."""
+        uids = {
+            tag: {self._deploy_with_archive(tag) for _ in range(2)}
+            for tag in deploy_order
+        }
+        for tag, expected_uids in uids.items():
+            assert (
+                self._list_endpoint_uids(function_name="function-1", function_tag=tag)
+                == expected_uids
+            )
+
+        self._db.delete_model_endpoint(
+            self._db_session,
+            project="project-1",
+            name="ep",
+            function_name="function-1",
+            function_tag="v1",
+            uid="*",
+        )
+        assert self._list_endpoint_uids() == uids["latest"]
+
     def test_failed_endpoint_relink_rolls_back_session(self) -> None:
         """The retry of store_function must run on a clean session."""
         self._store_function()

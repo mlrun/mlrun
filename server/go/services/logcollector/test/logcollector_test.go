@@ -101,7 +101,8 @@ func (suite *LogCollectorTestSuite) SetupSuite() {
 		suite.bufferSizeBytes, /* getLogsBufferSizeBytes */
 		common.LogTimeUpdateBytesInterval,
 		0,  /* advancedLogLevel */
-		10) /* listRunsChunkSize */
+		10, /* listRunsChunkSize */
+		0)  /* maxConsecutivePodNotFound */
 	suite.Require().NoError(err, "Failed to create log collector server")
 
 	// start log collector server in a goroutine, so it won't block the test

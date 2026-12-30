@@ -280,6 +280,13 @@ class ModelEndpoints:
                 project=project,
                 attributes=model_endpoints_dict.get("update"),
             )
+            framework.utils.singletons.db.get_db().link_model_endpoints_to_function_version(
+                session=db_session,
+                project=project,
+                uids=list(model_endpoints_dict.get("update")),
+                function_name=function_name,
+                function_tag=function_tag,
+            )
 
         if model_endpoints_dict.get("delete"):
             old_uids = model_endpoints_dict.get("delete")

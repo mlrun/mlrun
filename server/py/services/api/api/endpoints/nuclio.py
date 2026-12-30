@@ -783,6 +783,8 @@ def _handle_nuclio_deploy_status(
             project,
             tag,
             versioned=versioned,
+            # the function was deployed, so its model endpoints now belong to this version
+            relink_model_endpoints=versioned,
         )
         logger.info("Updating function status", function=fn)
 

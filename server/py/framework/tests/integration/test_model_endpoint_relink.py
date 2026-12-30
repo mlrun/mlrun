@@ -113,6 +113,7 @@ def test_overlapping_stores_of_the_same_function_tag_keep_the_endpoint_linked(
                 PROJECT,
                 "latest",
                 versioned=True,
+                relink_model_endpoints=True,
             )
         finally:
             framework.db.session.close_session(session)

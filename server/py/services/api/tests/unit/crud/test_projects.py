@@ -21,6 +21,7 @@ import unittest.mock
 import uuid
 
 import pytest
+import requests.exceptions
 import sqlalchemy.orm
 
 import mlrun
@@ -456,6 +457,69 @@ def test_wait_for_nuclio_project_deletion_keeps_user_auth_when_not_iguazio_v4(
 
     polled_auth_info = nuclio_client_mock.get_project.call_args.kwargs["auth_info"]
     assert polled_auth_info is user_auth_info
+
+
+@pytest.fixture
+def nuclio_check_client_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> unittest.mock.MagicMock:
+    """Stub the Nuclio client used by the delete pre-check, with no project secrets."""
+    monkeypatch.setattr(
+        mlrun.mlconf, "nuclio_dashboard_url", "http://nuclio-dashboard:8070"
+    )
+    monkeypatch.setattr(type(mlrun.mlconf), "is_api_running_on_k8s", lambda self: False)
+
+    nuclio_client_mock = unittest.mock.MagicMock()
+    monkeypatch.setattr(
+        "framework.utils.clients.nuclio.Client", lambda: nuclio_client_mock
+    )
+    return nuclio_client_mock
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        requests.exceptions.ConnectionError("Connection refused"),
+        requests.exceptions.ConnectTimeout("Connect timed out"),
+    ],
+)
+def test_verify_no_external_resources_nuclio_connection_error(
+    reset_projects_singleton: None,
+    nuclio_check_client_mock: unittest.mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    exception: requests.exceptions.RequestException,
+):
+    nuclio_check_client_mock.delete_project.side_effect = exception
+    warning_mock = unittest.mock.MagicMock()
+    monkeypatch.setattr(projects_crud.logger, "warning", warning_mock)
+
+    projects_crud.Projects()._verify_project_has_no_external_resources(
+        unittest.mock.MagicMock(), "some-project"
+    )
+
+    nuclio_check_client_mock.delete_project.assert_called_once()
+    warning_mock.assert_called_once()
+    assert warning_mock.call_args.kwargs["project"] == "some-project"
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        mlrun.errors.MLRunPreconditionFailedError("project has functions"),
+        requests.exceptions.ReadTimeout("Read timed out"),
+    ],
+)
+def test_verify_no_external_resources_nuclio_other_errors(
+    reset_projects_singleton: None,
+    nuclio_check_client_mock: unittest.mock.MagicMock,
+    exception: Exception,
+):
+    nuclio_check_client_mock.delete_project.side_effect = exception
+
+    with pytest.raises(type(exception)):
+        projects_crud.Projects()._verify_project_has_no_external_resources(
+            unittest.mock.MagicMock(), "some-project"
+        )
 
 
 # ----- 2PC follower hooks ---------------------------------------------------

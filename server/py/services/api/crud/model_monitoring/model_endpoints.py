@@ -395,6 +395,14 @@ class ModelEndpoints:
                 attributes=attributes,
                 uid=exist_model_endpoint.metadata.uid,
             )
+            if model_endpoint.spec.function_name:
+                framework.utils.singletons.db.get_db().link_model_endpoints_to_function_version(
+                    session=db_session,
+                    project=exist_model_endpoint.metadata.project,
+                    uids=[exist_model_endpoint.metadata.uid],
+                    function_name=model_endpoint.spec.function_name,
+                    function_tag=model_endpoint.spec.function_tag,
+                )
             return model_endpoint, "", [], {}
 
         else:

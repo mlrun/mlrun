@@ -514,7 +514,31 @@ class TestModelEndpoint(TestDatabaseBase):
         assert endpoint.uid == uid
         assert [tag.name for tag in endpoint.tags] == ["latest"]
 
-    def _create_endpoint(self, uid: str, strategy: str) -> None:
+    @pytest.mark.parametrize("batch", [True, False])
+    def test_reused_endpoint_is_linked_to_saved_version(self, batch: bool) -> None:
+        self._store_function()
+        uid = uuid.uuid4().hex
+        self._create_endpoint(uid, "inplace", batch=batch)
+        deployed_uid = self._store_versioned_function("latest", "deployed")
+
+        saved_uid = self._store_versioned_function("latest", "saved", deployed=False)
+        assert self._get_linked_function_uids() == {uid: deployed_uid}
+
+        self._create_endpoint(uid, "inplace", batch=batch)
+        assert self._get_linked_function_uids() == {uid: saved_uid}
+
+        # the function tag is on the unversioned record, so the endpoint is linked when the deployment is ready
+        self._store_function()
+        self._create_endpoint(uid, "inplace", batch=batch)
+        assert self._get_linked_function_uids() == {uid: saved_uid}
+
+    def _create_endpoint(self, uid: str, strategy: str, batch: bool = True) -> None:
+        model_endpoint = mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "ep", "project": "project-1", "uid": uid},
+            spec={"function_name": "function-1", "function_tag": "latest"},
+            status={"monitoring_mode": "disabled"},
+        )
+        strategy = mlrun.common.schemas.ModelEndpointCreationStrategy(strategy)
         with (
             unittest.mock.patch(
                 "framework.utils.singletons.db.get_db", return_value=self._db
@@ -524,25 +548,17 @@ class TestModelEndpoint(TestDatabaseBase):
                 "_delete_model_endpoint_monitoring_infra",
             ),
         ):
+            if not batch:
+                services.api.crud.ModelEndpoints().create_model_endpoint(
+                    db_session=self._db_session,
+                    model_endpoint=model_endpoint,
+                    creation_strategy=strategy,
+                    delete_background_task=unittest.mock.Mock(),
+                )
+                return
             services.api.crud.ModelEndpoints().create_model_endpoints(
                 db_session=self._db_session,
-                model_endpoints_instructions=[
-                    (
-                        mlrun.common.schemas.ModelEndpoint(
-                            metadata={
-                                "name": "ep",
-                                "project": "project-1",
-                                "uid": uid,
-                            },
-                            spec={
-                                "function_name": "function-1",
-                                "function_tag": "latest",
-                            },
-                            status={"monitoring_mode": "disabled"},
-                        ),
-                        mlrun.common.schemas.ModelEndpointCreationStrategy(strategy),
-                    )
-                ],
+                model_endpoints_instructions=[(model_endpoint, strategy)],
                 project="project-1",
                 function_name="function-1",
                 function_tag="latest",

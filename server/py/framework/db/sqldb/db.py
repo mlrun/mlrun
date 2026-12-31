@@ -14,9 +14,11 @@
 import abc
 import asyncio
 import collections
+import contextlib
 import functools
 import hashlib
 import inspect
+import json
 import pathlib
 import pickle
 import random
@@ -2853,7 +2855,8 @@ class SQLDB(DBInterface):
         When a new function version is deployed, link the newest endpoints of the function tag to it.
         They are recognized by their endpoint tag, which is named "latest" and has an obj_name in the format
         "<endpoint name>-<function name>-<function tag>". Archived endpoints stay linked to the function version they
-        were deployed with.
+        were deployed with, and so do endpoints of the previous version that the new version does not use: they are
+        still the newest ones if the deployment was ready before its own endpoints were created.
         """
         try:
             self._move_endpoints_to_function(
@@ -2872,11 +2875,69 @@ class SQLDB(DBInterface):
         self._lock_function_tag(
             session, project=project, function_name=fn_name, function_tag=fn_tag
         )
-        self._link_newest_endpoints_to_function(
+        endpoints = self._get_newest_endpoints_to_link(
             session, new_fn, project=project, fn_name=fn_name, fn_tag=fn_tag
         )
+        deployed_uids = self._get_function_endpoint_uids(new_fn)
+        # an endpoint that is not used by the new version belongs to the function it is linked to if that function
+        # uses it. Otherwise it was not created by a deployment (e.g. through the API), and follows the function tag.
+        linked_functions = {
+            function.id: self._get_function_endpoint_uids(function)
+            for function in session.query(Function).filter(
+                Function.id.in_(
+                    {
+                        endpoint.function_id
+                        for endpoint in endpoints
+                        if endpoint.uid not in deployed_uids
+                    }
+                )
+            )
+        }
+        self._link_endpoints_to_function(
+            session,
+            new_fn,
+            endpoint_ids=[
+                endpoint.id
+                for endpoint in endpoints
+                if endpoint.uid not in linked_functions.get(endpoint.function_id, set())
+                or endpoint.uid in deployed_uids
+            ],
+        )
 
-    def _link_newest_endpoints_to_function(
+    @staticmethod
+    def _get_function_endpoint_uids(function: Function) -> set[str]:
+        """
+        Get the uids of the endpoints that were assigned to the function when it was deployed: serving functions have
+        them in the class args of the graph steps, and nuclio and application functions in environment variables.
+        """
+        uid_key = mlrun.common.schemas.MonitoringData.MODEL_ENDPOINT_UID
+        env_vars = mlrun.common.schemas.model_monitoring.NuclioMonitoringEnvVars
+        spec = function.struct.get("spec") or {}
+        uids = set()
+
+        nodes = [spec.get("graph")]
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, dict):
+                if isinstance(node.get(uid_key), str):
+                    uids.add(node[uid_key])
+                nodes.extend(node.values())
+            elif isinstance(node, list):
+                nodes.extend(node)
+
+        for env_var in spec.get("env") or []:
+            name, value = env_var.get("name"), env_var.get("value")
+            if not value:
+                continue
+            if name == env_vars.MODEL_ENDPOINT_UID:
+                uids.add(value)
+            elif name == env_vars.MODEL_ENDPOINTS_MAP:
+                # users can override the variable, and that must not fail storing the function
+                with contextlib.suppress(ValueError, TypeError, AttributeError):
+                    uids.update(json.loads(value).values())
+        return uids
+
+    def _get_newest_endpoints_to_link(
         self,
         session,
         fn: Function,
@@ -2884,16 +2945,18 @@ class SQLDB(DBInterface):
         fn_name: str,
         fn_tag: str,
         uids: list[str] | None = None,
-    ) -> None:
+    ) -> list[sqlalchemy.engine.Row]:
         """
-        Link the newest endpoints of the function tag to the function record, all of them or only the given uids.
-        The function tag must be locked, so an endpoint can't be archived in the meantime.
+        Get the newest endpoints of the function tag that are not linked to the function record, all of them or only
+        the given uids. The function tag must be locked, so an endpoint can't be archived in the meantime.
         """
         obj_name_suffix = self._get_mep_tag_obj_name_suffix(
             function_name=fn_name, function_tag=fn_tag
         )
         query = (
-            session.query(ModelEndpoint.id)
+            session.query(
+                ModelEndpoint.id, ModelEndpoint.uid, ModelEndpoint.function_id
+            )
             .join(ModelEndpoint.Tag, ModelEndpoint.Tag.obj_id == ModelEndpoint.id)
             .join(Function, ModelEndpoint.function_id == Function.id)
             .filter(
@@ -2910,7 +2973,12 @@ class SQLDB(DBInterface):
         )
         if uids is not None:
             query = query.filter(ModelEndpoint.uid.in_(uids))
-        endpoint_ids = [row.id for row in query]
+        return query.all()
+
+    @staticmethod
+    def _link_endpoints_to_function(
+        session, fn: Function, endpoint_ids: list[int]
+    ) -> None:
         if not endpoint_ids:
             return
         session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
@@ -9011,13 +9079,18 @@ class SQLDB(DBInterface):
             if function_record is not None and not function_record.uid.startswith(
                 unversioned_tagged_object_uid_prefix
             ):
-                self._link_newest_endpoints_to_function(
+                endpoints = self._get_newest_endpoints_to_link(
                     session,
                     function_record,
                     project=project,
                     fn_name=function_name,
                     fn_tag=function_tag,
                     uids=uids,
+                )
+                self._link_endpoints_to_function(
+                    session,
+                    function_record,
+                    endpoint_ids=[endpoint.id for endpoint in endpoints],
                 )
         except SQLAlchemyError:
             # roll back so @retry_on_conflict retries on a clean session

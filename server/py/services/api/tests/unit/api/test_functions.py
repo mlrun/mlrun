@@ -758,6 +758,10 @@ def test_tracking_on_serving(
     )
 
     assert function_from_db["spec"]["track_models"]
+    assert (
+        function_from_db["status"]["state"]
+        == mlrun.common.schemas.FunctionState.deploying
+    )
 
 
 def _function_to_monkeypatch(monkeypatch, package: ModuleType, list_of_functions: list):

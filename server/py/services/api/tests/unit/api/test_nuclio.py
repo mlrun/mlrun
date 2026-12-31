@@ -750,6 +750,34 @@ def test_redeploy_that_is_ready_at_the_first_poll_stores_a_version(
     assert _get_linked_function_version(db, func_name) == second_version
 
 
+@pytest.mark.parametrize("state", ["ready", "unhealthy"])
+def test_deploy_status_of_a_saved_function_is_not_stored(
+    db: sqlalchemy.orm.Session,
+    client: fastapi.testclient.TestClient,
+    state: str,
+):
+    """A function was saved and not deployed, so the status is of the version that was deployed before it."""
+    services.api.tests.unit.api.utils.create_project(client, PROJECT)
+    func_name = _store_nuclio_function(db, "serving")
+    _store_model_endpoint(db, func_name)
+    nuclio_status = {"internalInvocationUrls": ["int.svc:8080"]}
+    _get_nuclio_deploy_status(client, func_name, nuclio_status)
+    deployed_version = _get_latest_function(db, func_name)["metadata"]["hash"]
+
+    function = mlrun.new_function(name=func_name, kind="serving", project=PROJECT)
+    function.spec.description = "saved"
+    saved_version = services.api.crud.Functions().store_function(
+        db, function.to_dict(), func_name, PROJECT, tag="latest", versioned=True
+    )
+    response = _get_nuclio_deploy_status(client, func_name, nuclio_status, state=state)
+
+    assert response.headers["x-mlrun-function-status"] == state
+    latest = _get_latest_function(db, func_name)
+    assert latest["metadata"]["hash"] == saved_version
+    assert not latest["status"].get("state")
+    assert _get_linked_function_version(db, func_name) == deployed_version
+
+
 def _store_model_endpoint(db: sqlalchemy.orm.Session, func_name: str) -> None:
     framework.utils.singletons.db.get_db().store_model_endpoint(
         db,

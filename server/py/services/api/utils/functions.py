@@ -92,6 +92,9 @@ def build_function(
             # which later in Nuclio will be masked and saved to secrets
             raw_config = fn.mask_sensitive_data_in_config()
 
+            # a function without a state is considered as saved and not deployed, so its deploy status is not stored
+            fn.status.state = mlrun.common.schemas.FunctionState.deploying
+
             # save without sensitive data
             fn.save(versioned=False)
 

@@ -29,7 +29,7 @@ import framework.db.session
 import framework.db.sqldb.db
 import framework.db.sqldb.models
 import framework.utils.singletons.db
-from framework.db.sqldb.models import Function
+from framework.db.sqldb.models import Function, ModelEndpoint
 
 PROJECT = "project-1"
 FUNCTION = "function-1"
@@ -56,25 +56,11 @@ def test_overlapping_stores_of_the_same_function_tag_keep_the_endpoint_linked(
     """
     session = framework.db.session.create_session()
     try:
-        db.create_project(
-            session,
-            mlrun.common.schemas.Project(
-                metadata=mlrun.common.schemas.ProjectMetadata(name=PROJECT),
-                spec=mlrun.common.schemas.ProjectSpec(),
-                kind=mlrun.common.schemas.ObjectKind.project,
-            ),
-        )
+        _create_project(db, session)
         db.store_function(
             session, _function("initial"), FUNCTION, PROJECT, "latest", versioned=True
         )
-        db.store_model_endpoint(
-            session,
-            mlrun.common.schemas.ModelEndpoint(
-                metadata={"name": "ep", "project": PROJECT},
-                spec={"function_name": FUNCTION, "function_tag": "latest"},
-                status={"monitoring_mode": "enabled"},
-            ),
-        )
+        _store_endpoint(db, session)
     finally:
         framework.db.session.close_session(session)
 
@@ -164,6 +150,100 @@ def test_overlapping_stores_of_the_same_function_tag_keep_the_endpoint_linked(
         )
     finally:
         framework.db.session.close_session(session)
+
+
+@pytest.mark.parametrize("overlapping", ["model_endpoint", "deployed_function"])
+def test_overlapping_store_while_archiving_a_model_endpoint(db, overlapping):
+    """
+    A store of an endpoint is paused before it takes the "latest" endpoint tag, while another endpoint with the same
+    name is stored, or a deployment of the same function tag becomes ready. All endpoints must keep an endpoint tag,
+    and the newest one must be linked to the function record that holds the function tag.
+    """
+    session = framework.db.session.create_session()
+    try:
+        _create_project(db, session)
+        db.store_function(session, _function("initial"), FUNCTION, PROJECT, "latest")
+        _store_endpoint(db, session)
+    finally:
+        framework.db.session.close_session(session)
+
+    slow_store_paused = threading.Event()
+    fast_store_done = threading.Event()
+    sqldb_class = framework.db.sqldb.db.SQLDB
+    original_tag_objects = sqldb_class.tag_objects_v2
+
+    def tag_objects(self, *args, **kwargs):
+        if threading.current_thread().name == "slow-store":
+            slow_store_paused.set()
+            fast_store_done.wait(3)
+        return original_tag_objects(self, *args, **kwargs)
+
+    def store(kind: str):
+        session = framework.db.session.create_session()
+        try:
+            if kind == "model_endpoint":
+                _store_endpoint(db, session)
+            else:
+                db.store_function(
+                    session,
+                    _function("deployed"),
+                    FUNCTION,
+                    PROJECT,
+                    "latest",
+                    versioned=True,
+                    relink_model_endpoints=True,
+                )
+        finally:
+            framework.db.session.close_session(session)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(sqldb_class, "tag_objects_v2", tag_objects)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            slow = executor.submit(_run_named, "slow-store", store, "model_endpoint")
+            assert slow_store_paused.wait(OVERLAP_TIMEOUT_SECONDS)
+            fast = executor.submit(_run_named, "fast-store", store, overlapping)
+            fast.add_done_callback(lambda _: fast_store_done.set())
+            errors = [
+                future.exception(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
+                for future in (slow, fast)
+            ]
+
+    session = framework.db.session.create_session()
+    try:
+        endpoints = session.query(ModelEndpoint).all()
+        assert errors == [None, None]
+        assert len(endpoints) == (3 if overlapping == "model_endpoint" else 2)
+        tag_names = [[tag.name for tag in endpoint.tags] for endpoint in endpoints]
+        assert all(len(names) == 1 for names in tag_names), tag_names
+        newest = [
+            endpoint for endpoint in endpoints if endpoint.tags[0].name == "latest"
+        ]
+        assert len(newest) == 1
+        assert [tag.name for tag in newest[0].function.tags] == ["latest"]
+    finally:
+        framework.db.session.close_session(session)
+
+
+def _create_project(db, session):
+    db.create_project(
+        session,
+        mlrun.common.schemas.Project(
+            metadata=mlrun.common.schemas.ProjectMetadata(name=PROJECT),
+            spec=mlrun.common.schemas.ProjectSpec(),
+            kind=mlrun.common.schemas.ObjectKind.project,
+        ),
+    )
+
+
+def _store_endpoint(db, session):
+    db.store_model_endpoint(
+        session,
+        mlrun.common.schemas.ModelEndpoint(
+            metadata={"name": "ep", "project": PROJECT},
+            spec={"function_name": FUNCTION, "function_tag": "latest"},
+            status={"monitoring_mode": "enabled"},
+        ),
+    )
 
 
 def _run_named(thread_name: str, func, *args):

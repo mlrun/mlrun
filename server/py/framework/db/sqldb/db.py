@@ -2867,11 +2867,11 @@ class SQLDB(DBInterface):
     def _move_endpoints_to_function(
         self, session, new_fn: Function, project: str, fn_name: str, fn_tag: str
     ) -> None:
-        # Lock the function tag, so a concurrent move of the same tag waits for this one to commit, and the endpoints
-        # end up linked to the same function as the tag
-        self._query(
-            session, Function.Tag, project=project, name=fn_tag, obj_name=fn_name
-        ).populate_existing().with_for_update().one_or_none()
+        # a concurrent move of the same tag waits for this one to commit, so the endpoints end up linked to the same
+        # function as the tag
+        self._lock_function_tag(
+            session, project=project, function_name=fn_name, function_tag=fn_tag
+        )
         obj_name_suffix = self._get_mep_tag_obj_name_suffix(
             function_name=fn_name, function_tag=fn_tag
         )
@@ -8799,26 +8799,71 @@ class SQLDB(DBInterface):
         function_tag: str,
         project: str,
     ) -> None:
-        meps = []
+        self._store_model_endpoints(
+            session,
+            model_endpoints=model_endpoints,
+            function_name=function_name,
+            function_tag=function_tag,
+            project=project,
+        )
+
+    def store_model_endpoint(
+        self,
+        session,
+        model_endpoint: mlrun.common.schemas.ModelEndpoint,
+    ) -> str:
+        meps = self._store_model_endpoints(
+            session,
+            model_endpoints=[model_endpoint],
+            function_name=model_endpoint.spec.function_name,
+            function_tag=model_endpoint.spec.function_tag,
+            project=model_endpoint.metadata.project,
+        )
+        return meps[0].uid
+
+    @retry_on_conflict
+    def _store_model_endpoints(
+        self,
+        session,
+        model_endpoints: list[mlrun.common.schemas.ModelEndpoint],
+        function_name: str | None,
+        function_tag: str | None,
+        project: str,
+    ) -> list[ModelEndpoint]:
+        """
+        Store new endpoints and their endpoint tags in one transaction, while the function tag is locked. Stores of the
+        same function tag, and the re-link of its endpoints when a deployment is ready, run one after the other, so an
+        endpoint is archived once and new endpoints are not left on a function record that the tag moved from.
+        """
         function_tag = function_tag or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
+        # the reads that follow the lock must see what was committed while waiting for it
+        self._commit_and_set_isolation_for_locking(session)
+        if function_name:
+            self._lock_function_tag(
+                session,
+                project=project,
+                function_name=function_name,
+                function_tag=function_tag,
+            )
         function_record = self._get_mep_function(
             session=session,
             function_name=function_name,
             function_tag=function_tag,
             project=project,
         )
-        if function_record is not None:
-            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
+        obj_name_suffix = (
+            self._get_mep_tag_obj_name_suffix(
                 function_name=function_record.name, function_tag=function_tag
             )
-        else:
-            obj_name_suffix = None
-        for model_endpoint in model_endpoints:
-            meps.append(
-                self._create_mep_record_to_store(model_endpoint, function_record)
-            )
-
-        self._upsert_batch(session, meps)
+            if function_record is not None
+            else None
+        )
+        meps = [
+            self._create_mep_record_to_store(model_endpoint, function_record)
+            for model_endpoint in model_endpoints
+        ]
+        self._verify_model_endpoints_do_not_exist(session, meps)
+        self._flush(session, meps)
         self._tag_archived_model_endpoints(session, meps, project, obj_name_suffix)
         self.tag_objects_v2(
             session,
@@ -8828,46 +8873,36 @@ class SQLDB(DBInterface):
             obj_name_attribute=["name"],
             obj_name_suffix=obj_name_suffix,
         )
+        return meps
 
-    def store_model_endpoint(
-        self,
-        session,
-        model_endpoint: mlrun.common.schemas.ModelEndpoint,
-    ) -> str:
-        function_tag = (
-            model_endpoint.spec.function_tag
-            or mlrun.common.constants.RESERVED_TAG_NAME_LATEST
-        )
-        function_record = self._get_mep_function(
-            session=session,
-            function_name=model_endpoint.spec.function_name,
-            function_tag=function_tag,
-            project=model_endpoint.metadata.project,
-        )
-        if function_record is not None:
-            obj_name_suffix = self._get_mep_tag_obj_name_suffix(
-                function_name=function_record.name, function_tag=function_tag
-            )
-        else:
-            obj_name_suffix = None
-        mep = self._create_mep_record_to_store(model_endpoint, function_record)
-        logger.debug(
-            "Storing Model Endpoint Before upsert",
-            metadata=model_endpoint.metadata,
-        )
-        self._upsert(session, [mep])
-        self._tag_archived_model_endpoints(
-            session, [mep], model_endpoint.metadata.project, obj_name_suffix
-        )
-        self.tag_objects_v2(
+    def _lock_function_tag(
+        self, session, project: str, function_name: str, function_tag: str
+    ) -> None:
+        """Lock the function tag until the end of the transaction"""
+        self._query(
             session,
-            [mep],
-            model_endpoint.metadata.project,
-            mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
-            obj_name_attribute=["name"],
-            obj_name_suffix=obj_name_suffix,
-        )
-        return mep.uid
+            Function.Tag,
+            project=project,
+            name=function_tag,
+            obj_name=function_name,
+        ).populate_existing().with_for_update().one_or_none()
+
+    @staticmethod
+    def _verify_model_endpoints_do_not_exist(
+        session, endpoints: list[ModelEndpoint]
+    ) -> None:
+        # retrying can't resolve this conflict, so fail before the insert
+        uids = [endpoint.uid for endpoint in endpoints if endpoint.uid]
+        existing_uids = [
+            row.uid
+            for row in session.query(ModelEndpoint.uid).filter(
+                ModelEndpoint.uid.in_(uids)
+            )
+        ]
+        if existing_uids:
+            raise mlrun.errors.MLRunConflictError(
+                f"Model endpoints already exist: {', '.join(existing_uids)}"
+            )
 
     @staticmethod
     def _tag_archived_model_endpoints(

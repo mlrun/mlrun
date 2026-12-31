@@ -458,6 +458,43 @@ class TestModelEndpoint(TestDatabaseBase):
         function_uid = self._store_versioned_function("latest", "second")
         assert self._get_linked_function_uids() == {uid: function_uid}
 
+    def test_store_existing_endpoint_uid_fails_without_retrying(self) -> None:
+        self._store_function()
+        uid = uuid.uuid4().hex
+        self._create_endpoint(uid, "archive")
+
+        with (
+            unittest.mock.patch.object(
+                self._db,
+                "_get_mep_function",
+                side_effect=self._db._get_mep_function,
+            ) as get_function,
+            pytest.raises(mlrun.errors.MLRunConflictError),
+        ):
+            self._create_endpoint(uid, "archive")
+        get_function.assert_called_once()
+
+        endpoint = self._db_session.query(ModelEndpoint).one()
+        assert [tag.name for tag in endpoint.tags] == ["latest"]
+
+    def test_failed_archive_does_not_store_the_new_endpoint(self) -> None:
+        self._store_function()
+        uid = uuid.uuid4().hex
+        self._create_endpoint(uid, "archive")
+
+        with (
+            unittest.mock.patch.object(
+                self._db, "tag_objects_v2", side_effect=RuntimeError("failed")
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            self._create_endpoint(uuid.uuid4().hex, "archive")
+        self._db_session.rollback()
+
+        endpoint = self._db_session.query(ModelEndpoint).one()
+        assert endpoint.uid == uid
+        assert [tag.name for tag in endpoint.tags] == ["latest"]
+
     def _create_endpoint(self, uid: str, strategy: str) -> None:
         with (
             unittest.mock.patch(

@@ -513,6 +513,10 @@ def _deploy_function(
                     reason=str(exc),
                 )
 
+        # a redeployed function carries the status of its previous deployment. Reset the state, otherwise a deployment
+        # that is ready at the first status poll looks unchanged, and its version is not stored
+        fn.status.state = mlrun.common.schemas.FunctionState.deploying
+
         # save the function to DB
         fn.save(versioned=False)
 

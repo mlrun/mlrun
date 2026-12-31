@@ -304,6 +304,25 @@ class TestModelEndpoint(TestDatabaseBase):
         )
         assert self._list_endpoint_uids() == set()
 
+    def test_function_tag_with_only_archived_endpoint_does_not_fall_back(self) -> None:
+        """The function tags share one function record, and the newest endpoint of "v1" was deleted."""
+        archived_uid, _ = self._deploy_with_archive("v1")
+        newest_uid, _ = self._deploy_with_archive("v1")
+        latest_uid, _ = self._deploy_with_archive("latest")
+        assert len(set(self._get_linked_function_uids().values())) == 1
+        self._db.delete_model_endpoint(
+            self._db_session, project="project-1", name="ep", uid=newest_uid
+        )
+
+        filters = {"function_name": "function-1", "function_tag": "v1"}
+        assert self._list_endpoint_uids(**filters) == {archived_uid}
+        assert self._list_endpoint_uids(**filters, latest_only=True) == set()
+
+        self._db.delete_model_endpoint(
+            self._db_session, project="project-1", name="ep", uid="*", **filters
+        )
+        assert self._list_endpoint_uids() == {latest_uid}
+
     @pytest.mark.parametrize("function_name", ["function-1", None])
     def test_delete_by_function_tag_keeps_other_endpoints(
         self, function_name: str | None

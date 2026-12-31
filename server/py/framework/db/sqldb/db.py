@@ -6307,7 +6307,11 @@ class SQLDB(DBInterface):
         own_endpoint_function = sqlalchemy.orm.aliased(Function)
         function_tag_has_own_endpoint = sqlalchemy.exists().where(
             own_endpoint_tag.project == ModelEndpoint.project,
-            own_endpoint_tag.name == latest,
+            # an archived endpoint is also an endpoint of the function tag
+            or_(
+                own_endpoint_tag.name == latest,
+                own_endpoint_tag.name.startswith(archived_model_endpoint_tag_prefix),
+            ),
             own_endpoint_tag.obj_name == own_obj_name(ModelEndpoint),
             own_endpoint.id == own_endpoint_tag.obj_id,
             # different endpoint names, function names and function tags can add up to the same obj_name

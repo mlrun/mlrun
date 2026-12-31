@@ -532,6 +532,18 @@ class TestModelEndpoint(TestDatabaseBase):
         self._create_endpoint(uid, "inplace", batch=batch)
         assert self._get_linked_function_uids() == {uid: saved_uid}
 
+    @pytest.mark.parametrize("batch", [True, False])
+    def test_reused_endpoint_that_was_archived_is_not_linked(self, batch: bool) -> None:
+        """A late in-place update of an endpoint that another deployment has already archived."""
+        archived_uid, first_version = self._deploy_with_archive("latest", "first")
+        newest_uid, second_version = self._deploy_with_archive("latest", "second")
+
+        self._create_endpoint(archived_uid, "inplace", batch=batch)
+        assert self._get_linked_function_uids() == {
+            archived_uid: first_version,
+            newest_uid: second_version,
+        }
+
     def _create_endpoint(self, uid: str, strategy: str, batch: bool = True) -> None:
         model_endpoint = mlrun.common.schemas.ModelEndpoint(
             metadata={"name": "ep", "project": "project-1", "uid": uid},

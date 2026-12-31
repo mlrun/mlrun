@@ -224,6 +224,80 @@ def test_overlapping_store_while_archiving_a_model_endpoint(db, overlapping):
         framework.db.session.close_session(session)
 
 
+def test_deployment_is_ready_while_linking_a_reused_model_endpoint(db):
+    """
+    The link of a reused endpoint is paused after it read the function version that holds the function tag, while a
+    deployment of the same function tag becomes ready. The endpoint must end up on the newly deployed version.
+    """
+    session = framework.db.session.create_session()
+    try:
+        _create_project(db, session)
+        db.store_function(
+            session, _function("initial"), FUNCTION, PROJECT, "latest", versioned=True
+        )
+        _store_endpoint(db, session)
+        uid = session.query(ModelEndpoint).one().uid
+        # the function tag moves to a saved version, so there is a version to link the endpoint to
+        db.store_function(
+            session, _function("saved"), FUNCTION, PROJECT, "latest", versioned=True
+        )
+    finally:
+        framework.db.session.close_session(session)
+
+    link_paused = threading.Event()
+    deployed = threading.Event()
+    sqldb_class = framework.db.sqldb.db.SQLDB
+    original_get_function = sqldb_class._get_mep_function
+
+    def get_function(self, *args, **kwargs):
+        function = original_get_function(self, *args, **kwargs)
+        link_paused.set()
+        deployed.wait(3)
+        return function
+
+    def link():
+        session = framework.db.session.create_session()
+        try:
+            db.link_model_endpoints_to_function_version(
+                session, PROJECT, [uid], FUNCTION, "latest"
+            )
+        finally:
+            framework.db.session.close_session(session)
+
+    def deploy():
+        session = framework.db.session.create_session()
+        try:
+            db.store_function(
+                session,
+                _function("deployed"),
+                FUNCTION,
+                PROJECT,
+                "latest",
+                versioned=True,
+                relink_model_endpoints=True,
+            )
+        finally:
+            framework.db.session.close_session(session)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(sqldb_class, "_get_mep_function", get_function)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            link_future = executor.submit(link)
+            assert link_paused.wait(OVERLAP_TIMEOUT_SECONDS)
+            deploy_future = executor.submit(deploy)
+            deploy_future.add_done_callback(lambda _: deployed.set())
+            link_future.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
+            deploy_future.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
+
+    session = framework.db.session.create_session()
+    try:
+        function = session.query(ModelEndpoint).one().function
+        assert [tag.name for tag in function.tags] == ["latest"]
+        assert function.struct["spec"]["description"] == "deployed"
+    finally:
+        framework.db.session.close_session(session)
+
+
 def _create_project(db, session):
     db.create_project(
         session,

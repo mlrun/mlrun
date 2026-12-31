@@ -2872,30 +2872,49 @@ class SQLDB(DBInterface):
         self._lock_function_tag(
             session, project=project, function_name=fn_name, function_tag=fn_tag
         )
+        self._link_newest_endpoints_to_function(
+            session, new_fn, project=project, fn_name=fn_name, fn_tag=fn_tag
+        )
+
+    def _link_newest_endpoints_to_function(
+        self,
+        session,
+        fn: Function,
+        project: str,
+        fn_name: str,
+        fn_tag: str,
+        uids: list[str] | None = None,
+    ) -> None:
+        """
+        Link the newest endpoints of the function tag to the function record, all of them or only the given uids.
+        The function tag must be locked, so an endpoint can't be archived in the meantime.
+        """
         obj_name_suffix = self._get_mep_tag_obj_name_suffix(
             function_name=fn_name, function_tag=fn_tag
         )
-        endpoint_ids = [
-            row.id
-            for row in session.query(ModelEndpoint.id)
+        query = (
+            session.query(ModelEndpoint.id)
             .join(ModelEndpoint.Tag, ModelEndpoint.Tag.obj_id == ModelEndpoint.id)
             .join(Function, ModelEndpoint.function_id == Function.id)
             .filter(
                 # different function names and tags can add up to the same suffix
                 Function.name == fn_name,
                 Function.project == project,
-                Function.id != new_fn.id,
+                Function.id != fn.id,
                 ModelEndpoint.Tag.project == project,
                 ModelEndpoint.Tag.name
                 == mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
                 ModelEndpoint.Tag.obj_name
                 == ModelEndpoint.name.concat(obj_name_suffix),
             )
-        ]
+        )
+        if uids is not None:
+            query = query.filter(ModelEndpoint.uid.in_(uids))
+        endpoint_ids = [row.id for row in query]
         if not endpoint_ids:
             return
         session.query(ModelEndpoint).filter(ModelEndpoint.id.in_(endpoint_ids)).update(
-            {ModelEndpoint.function_id: new_fn.id}, synchronize_session=False
+            {ModelEndpoint.function_id: fn.id}, synchronize_session=False
         )
 
     def list_functions(
@@ -8947,6 +8966,7 @@ class SQLDB(DBInterface):
             if tag.obj_id not in new_endpoint_ids
         )
 
+    @retry_on_conflict
     def link_model_endpoints_to_function_version(
         self,
         session,
@@ -8957,24 +8977,40 @@ class SQLDB(DBInterface):
     ) -> None:
         """
         Link existing endpoints, which are reused by a deployment or a batch run, to the function version that holds the
-        function tag. If the function tag is on the unversioned record the function is not deployed yet, and the
-        endpoints are linked when it is.
+        function tag. Endpoints that were archived in the meantime are skipped. If the function tag is on the
+        unversioned record the function is not deployed yet, and the endpoints are linked when it is.
         """
-        function_record = self._get_mep_function(
-            session=session,
-            function_name=function_name,
-            function_tag=function_tag,
-            project=project,
-        )
-        if function_record is None or function_record.uid.startswith(
-            unversioned_tagged_object_uid_prefix
-        ):
-            return
-        session.query(ModelEndpoint).filter(
-            ModelEndpoint.project == project, ModelEndpoint.uid.in_(uids)
-        ).update(
-            {ModelEndpoint.function_id: function_record.id}, synchronize_session=False
-        )
+        # the reads that follow the lock must see what was committed while waiting for it
+        self._commit_and_set_isolation_for_locking(session)
+        try:
+            self._lock_function_tag(
+                session,
+                project=project,
+                function_name=function_name,
+                function_tag=function_tag,
+            )
+            function_record = self._get_mep_function(
+                session=session,
+                function_name=function_name,
+                function_tag=function_tag,
+                project=project,
+            )
+            if function_record is not None and not function_record.uid.startswith(
+                unversioned_tagged_object_uid_prefix
+            ):
+                self._link_newest_endpoints_to_function(
+                    session,
+                    function_record,
+                    project=project,
+                    fn_name=function_name,
+                    fn_tag=function_tag,
+                    uids=uids,
+                )
+        except SQLAlchemyError:
+            # roll back so @retry_on_conflict retries on a clean session
+            session.rollback()
+            raise
+        # also releases the lock when there is nothing to link
         self._commit(session, [])
 
     def _get_mep_function(

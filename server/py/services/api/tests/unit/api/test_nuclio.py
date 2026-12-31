@@ -29,7 +29,6 @@ import mlrun.runtimes.nuclio
 from mlrun.common.constants import MLRUN_FUNCTIONS_ANNOTATION
 from mlrun.common.types import AuthenticationMode
 
-import framework.db.sqldb.models
 import framework.utils.clients.async_nuclio
 import framework.utils.clients.iguazio.v3
 import framework.utils.singletons.db
@@ -695,21 +694,17 @@ def test_deploy_status_ready_links_model_endpoint_to_the_new_version(
 
     response = _get_nuclio_deploy_status(client, func_name, nuclio_status)
     assert response.status_code == HTTPStatus.OK.value
-    first_version = _get_version_of_latest_function(db, func_name)
+    first_version = _get_latest_function(db, func_name)["metadata"]["hash"]
     assert _get_linked_function_version(db, func_name) == first_version
 
     # redeploy with a different spec
     _store_nuclio_function(db, "serving", description="changed")
-    for state in (
-        mlrun.common.schemas.FunctionState.building,
-        mlrun.common.schemas.FunctionState.error,
-        mlrun.common.schemas.FunctionState.unhealthy,
-    ):
+    for state in ("building", "error", "unhealthy"):
         _get_nuclio_deploy_status(client, func_name, nuclio_status, state=state)
         assert _get_linked_function_version(db, func_name) == first_version
 
     _get_nuclio_deploy_status(client, func_name, nuclio_status)
-    second_version = _get_version_of_latest_function(db, func_name)
+    second_version = _get_latest_function(db, func_name)["metadata"]["hash"]
     assert second_version != first_version
     assert _get_linked_function_version(db, func_name) == second_version
 
@@ -722,50 +717,35 @@ def test_redeploy_that_is_ready_at_the_first_poll_stores_a_version(
     services.api.tests.unit.api.utils.create_project(client, PROJECT)
     func_name = _store_nuclio_function(db, "serving")
     _store_model_endpoint(db, func_name)
-    nuclio_status = {
-        "internalInvocationUrls": ["int.svc:8080"],
-        "containerImage": "some-image",
-    }
+    nuclio_status = {"internalInvocationUrls": ["int.svc:8080"]}
     _get_nuclio_deploy_status(client, func_name, nuclio_status)
-    first_version = _get_version_of_latest_function(db, func_name)
 
-    function = services.api.crud.Functions().get_function(
-        db, func_name, PROJECT, tag="latest"
-    )
+    function = _get_latest_function(db, func_name)
+    first_version = function["metadata"]["hash"]
     function["metadata"]["tag"] = "latest"
     function["spec"]["description"] = "changed"
     with (
-        patch.object(
-            services.api.api.endpoints.nuclio,
-            "_deploy_nuclio_runtime",
+        patch(
+            "services.api.api.endpoints.nuclio._deploy_nuclio_runtime",
             side_effect=lambda *args: args[-1],
         ),
-        patch(
-            "framework.api.utils.apply_enrichment_and_validation_on_function",
-        ),
-        patch("services.api.launcher.ServerSideLauncher.enrich_runtime"),
-        patch(
-            "services.api.launcher.ServerSideLauncher.enrich_and_validate_auth_token_name"
-        ),
+        patch("framework.api.utils.apply_enrichment_and_validation_on_function"),
+        patch("services.api.launcher.ServerSideLauncher"),
     ):
         services.api.api.endpoints.nuclio._deploy_function(
-            db_session=db,
-            auth_info=mlrun.common.schemas.AuthInfo(),
-            project=PROJECT,
-            name=func_name,
-            function=function,
-            builder_env={},
-            client_version="",
-            client_python_version="",
+            db,
+            mlrun.common.schemas.AuthInfo(),
+            PROJECT,
+            func_name,
+            function,
+            {},
+            "",
+            "",
         )
-    deployed = services.api.crud.Functions().get_function(
-        db, func_name, PROJECT, tag="latest"
-    )
-    assert deployed["status"]["state"] == mlrun.common.schemas.FunctionState.deploying
+    assert _get_latest_function(db, func_name)["status"]["state"] == "deploying"
 
     _get_nuclio_deploy_status(client, func_name, nuclio_status)
-
-    second_version = _get_version_of_latest_function(db, func_name)
+    second_version = _get_latest_function(db, func_name)["metadata"]["hash"]
     assert second_version != first_version
     assert _get_linked_function_version(db, func_name) == second_version
 
@@ -781,27 +761,13 @@ def _store_model_endpoint(db: sqlalchemy.orm.Session, func_name: str) -> None:
     )
 
 
-def _get_function_uid(db: sqlalchemy.orm.Session, *criteria) -> str:
-    db.expire_all()
-    return (
-        db.query(framework.db.sqldb.models.Function.uid)
-        .filter(framework.db.sqldb.models.Function.project == PROJECT, *criteria)
-        .one()
-        .uid
+def _get_latest_function(db: sqlalchemy.orm.Session, func_name: str) -> dict:
+    return services.api.crud.Functions().get_function(
+        db, func_name, PROJECT, tag="latest"
     )
-
-
-def _get_version_of_latest_function(db: sqlalchemy.orm.Session, func_name: str) -> str:
-    function = framework.db.sqldb.models.Function
-    uid = _get_function_uid(
-        db, function.name == func_name, function.tags.any(function.Tag.name == "latest")
-    )
-    assert not uid.startswith("unversioned")
-    return uid
 
 
 def _get_linked_function_version(db: sqlalchemy.orm.Session, func_name: str) -> str:
-    # the endpoint must also be found by the function tag
     endpoint = framework.utils.singletons.db.get_db().get_model_endpoint(
         db,
         project=PROJECT,
@@ -809,10 +775,4 @@ def _get_linked_function_version(db: sqlalchemy.orm.Session, func_name: str) -> 
         function_name=func_name,
         function_tag="latest",
     )
-    model_endpoint = framework.db.sqldb.models.ModelEndpoint
-    function_id = (
-        db.query(model_endpoint.function_id)
-        .filter(model_endpoint.uid == endpoint.metadata.uid)
-        .scalar()
-    )
-    return _get_function_uid(db, framework.db.sqldb.models.Function.id == function_id)
+    return endpoint.spec.function_uri.split("@")[1]

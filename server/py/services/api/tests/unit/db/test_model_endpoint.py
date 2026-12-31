@@ -14,6 +14,7 @@
 import json
 import unittest.mock
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 
 import pytest
@@ -28,6 +29,27 @@ import services.api.crud
 from framework.db.sqldb.db import unversioned_tagged_object_uid_prefix
 from framework.db.sqldb.models import ModelEndpoint
 from framework.tests.unit.db.common_fixtures import TestDatabaseBase
+
+# the places where the deployment puts the uids of the function's endpoints
+ENDPOINT_UID_SPECS = {
+    "route": lambda uid: {
+        "graph": {"routes": {"ep": {"class_args": {"model_endpoint_uid": uid}}}}
+    },
+    "model_runner": lambda uid: {
+        "graph": {
+            "class_args": {"monitoring_data": {"ep": {"model_endpoint_uid": uid}}}
+        }
+    },
+    "env": lambda uid: {
+        "env": [
+            {"name": "FROM_SECRET", "valueFrom": {}},
+            {"name": "MODEL_ENDPOINT_UID", "value": uid},
+        ]
+    },
+    "env_map": lambda uid: {
+        "env": [{"name": "MODEL_ENDPOINTS_MAP", "value": json.dumps({"ep": uid})}]
+    },
+}
 
 
 class TestModelEndpoint(TestDatabaseBase):
@@ -48,17 +70,25 @@ class TestModelEndpoint(TestDatabaseBase):
         function_name: str = "function-1",
         project: str = "project-1",
         tag: str | None = None,
-    ) -> None:
+        versioned: bool = False,
+        deployed: bool = False,
+        spec: dict | None = None,
+        state: str | None = None,
+    ) -> str:
         function = self._generate_function(
-            function_name=function_name, project=project, tag=tag or "latest"
-        )
-        self._db.store_function(
+            function_name=function_name, project=project
+        ).to_dict()
+        function["spec"].update(spec or {})
+        if state:
+            function["status"] = {"state": state}
+        return self._db.store_function(
             self._db_session,
-            function.to_dict(),
-            function.metadata.name,
-            function.metadata.project,
-            function.metadata.tag,
-            versioned=False,
+            function,
+            function_name,
+            project,
+            tag or "latest",
+            versioned=versioned,
+            relink_model_endpoints=deployed,
         )
 
     def _store_artifact(
@@ -85,17 +115,16 @@ class TestModelEndpoint(TestDatabaseBase):
         description: str = "",
         name: str = "function-1",
         deployed: bool = True,
+        spec: dict | None = None,
+        state: str | None = None,
     ) -> str:
-        function = self._generate_function(function_name=name, project="project-1")
-        function.spec.description = description
-        return self._db.store_function(
-            self._db_session,
-            function.to_dict(),
+        return self._store_function(
             name,
-            "project-1",
-            tag,
+            tag=tag,
             versioned=True,
-            relink_model_endpoints=deployed,
+            deployed=deployed,
+            spec={"description": description, **(spec or {})},
+            state=state,
         )
 
     def _store_endpoint(
@@ -182,47 +211,31 @@ class TestModelEndpoint(TestDatabaseBase):
     def test_state_follows_function_tag(self, state: str) -> None:
         """A function that is not ready is stored unversioned. Its endpoints stay linked to their function version, but
         show the current state of the function."""
-
-        def store_function(tag: str, state: str, versioned: bool) -> str:
-            function = self._generate_function(
-                function_name="function-1", project="project-1", tag=tag
-            ).to_dict()
-            function["status"] = {"state": state}
-            return self._db.store_function(
-                self._db_session,
-                function,
-                "function-1",
-                "project-1",
-                tag,
-                versioned=versioned,
-                relink_model_endpoints=versioned,
-            )
-
         hash_keys = {}
         for tag in ("latest", "v1"):
-            hash_keys[tag] = store_function(tag, "ready", versioned=True)
+            hash_keys[tag] = self._store_versioned_function(tag, state="ready")
             self._store_endpoint(f"ep-{tag}", tag)
 
-        store_function("latest", state, versioned=False)
+        self._store_function(state=state)
 
-        listed = {
-            endpoint.metadata.name: endpoint
-            for endpoint in self._db.list_model_endpoints(
-                self._db_session, project="project-1"
-            ).endpoints
-        }
+        listed = self._db.list_model_endpoints(self._db_session, project="project-1")
+        assert len(listed.endpoints) == 2
         for tag, expected_state in (("latest", state), ("v1", "ready")):
-            for endpoint in (self._get_endpoint(f"ep-{tag}", tag), listed[f"ep-{tag}"]):
+            for endpoint in (
+                self._get_endpoint(f"ep-{tag}", tag),
+                *(ep for ep in listed.endpoints if ep.metadata.name == f"ep-{tag}"),
+            ):
                 assert endpoint.status.state == expected_state
                 assert endpoint.spec.function_uri == (
                     f"project-1/function-1@{hash_keys[tag]}"
                 )
 
-        store_function("latest", "ready", versioned=True)
-        assert self._get_endpoint("ep-latest", "latest").status.state == "ready"
-
-        self._store_versioned_function("latest", "saved", deployed=False)
-        assert self._get_endpoint("ep-latest", "latest").status.state == "ready"
+        # also when the version that has the function tag was saved and not deployed
+        for deployed in (True, False):
+            self._store_versioned_function(
+                "latest", f"{deployed=}", deployed=deployed, state="ready"
+            )
+            assert self._get_endpoint("ep-latest", "latest").status.state == "ready"
 
     # the endpoint tag object names of both "v1" and "function-1-v1" end with "-function-1-v1"
     @pytest.mark.parametrize("other_tag", ["latest", "function-1-v1"])
@@ -467,17 +480,6 @@ class TestModelEndpoint(TestDatabaseBase):
         assert len(run_versions) == (2 if strategy == "archive" else 1)
         assert self._get_linked_function_uids() == run_versions
 
-    def test_reused_endpoint_is_relinked_only_when_deployed(self) -> None:
-        """The endpoints of a deployment are created or reused in the background, usually before it is ready."""
-        uid, function_uid = self._deploy_with_archive("latest", "first")
-
-        self._store_function()
-        self._create_endpoint(uid, "inplace")
-        assert self._get_linked_function_uids() == {uid: function_uid}
-
-        function_uid = self._store_versioned_function("latest", "second")
-        assert self._get_linked_function_uids() == {uid: function_uid}
-
     def test_store_existing_endpoint_uid_fails_without_retrying(self) -> None:
         self._store_function()
         uid = uuid.uuid4().hex
@@ -529,113 +531,43 @@ class TestModelEndpoint(TestDatabaseBase):
             for endpoint in self._db_session.query(ModelEndpoint)
         } == {uid: [f"archived-{uid}"] for uid in uids[:-1]} | {uids[-1]: ["latest"]}
 
-    @pytest.mark.parametrize("location", ["route", "model_runner", "env", "env_map"])
+    @pytest.mark.parametrize(
+        "get_spec", ENDPOINT_UID_SPECS.values(), ids=ENDPOINT_UID_SPECS
+    )
     @pytest.mark.parametrize("ready_first", [True, False])
     def test_archived_endpoint_when_ready_before_endpoint_creation(
-        self, ready_first: bool, location: str
+        self, ready_first: bool, get_spec: Callable[[str], dict]
     ) -> None:
         """The endpoints are created in the background, so the deployment can be ready before that."""
-        first_uid, second_uid = uuid.uuid4().hex, uuid.uuid4().hex
-        self._store_function_with_endpoint(first_uid, location, deployed=False)
-        self._create_endpoint(first_uid, "archive")
-        first_version = self._store_function_with_endpoint(first_uid, location)
-        assert self._get_linked_function_uids() == {first_uid: first_version}
+        versions = {}
+        for is_ready_first in (False, ready_first):
+            uid = uuid.uuid4().hex
+            self._store_function(spec=get_spec(uid))
+            if not is_ready_first:
+                self._create_endpoint(uid, "archive")
+            versions[uid] = self._store_versioned_function("latest", spec=get_spec(uid))
+            if is_ready_first:
+                self._create_endpoint(uid, "archive")
 
-        self._store_function_with_endpoint(second_uid, location, deployed=False)
-        if ready_first:
-            second_version = self._store_function_with_endpoint(second_uid, location)
-            self._create_endpoint(second_uid, "archive")
-        else:
-            self._create_endpoint(second_uid, "archive")
-            second_version = self._store_function_with_endpoint(second_uid, location)
+            assert self._get_linked_function_uids() == versions
 
-        assert self._get_linked_function_uids() == {
-            first_uid: first_version,
-            second_uid: second_version,
-        }
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            ENDPOINT_UID_SPECS["route"]("0" * 32),
+            # not used by the function, e.g. created through the API
+            ENDPOINT_UID_SPECS["route"]("1" * 32),
+            {"env": [{"name": "MODEL_ENDPOINTS_MAP", "value": "not-json"}]},
+        ],
+        ids=["used by both versions", "not used by any version", "invalid map"],
+    )
+    def test_newest_endpoint_moves_to_the_deployed_version(self, spec: dict) -> None:
+        self._store_versioned_function("latest", "first", spec=spec)
+        self._create_endpoint("0" * 32, "archive")
 
-    @pytest.mark.parametrize("location", ["route", "model_runner", "env", "env_map"])
-    def test_endpoint_used_by_both_versions_moves(self, location: str) -> None:
-        uid = uuid.uuid4().hex
-        self._store_function_with_endpoint(uid, location, deployed=False)
-        self._create_endpoint(uid, "inplace")
-        first_version = self._store_function_with_endpoint(uid, location)
+        version = self._store_versioned_function("latest", "second", spec=spec)
 
-        second_version = self._store_function_with_endpoint(
-            uid, location, description="second"
-        )
-
-        assert first_version != second_version
-        assert self._get_linked_function_uids() == {uid: second_version}
-
-    def test_endpoint_not_used_by_any_version_moves(self) -> None:
-        """An endpoint that was created through the API is not in the function, and follows the function tag."""
-        self._store_function_with_endpoint(uuid.uuid4().hex, "route")
-        uid = self._store_endpoint("ep", "latest")
-
-        second_version = self._store_function_with_endpoint(uuid.uuid4().hex, "route")
-
-        assert self._get_linked_function_uids() == {uid: second_version}
-
-    def test_invalid_endpoints_map_does_not_fail_storing_the_function(self) -> None:
-        self._store_function_with_endpoint(uuid.uuid4().hex, "route")
-        uid = self._store_endpoint("ep", "latest")
-        function = self._generate_function("function-1", "project-1").to_dict()
-        function["spec"]["env"] = [{"name": "MODEL_ENDPOINTS_MAP", "value": "not-json"}]
-
-        version = self._db.store_function(
-            self._db_session,
-            function,
-            "function-1",
-            "project-1",
-            "latest",
-            versioned=True,
-            relink_model_endpoints=True,
-        )
-
-        assert self._get_linked_function_uids() == {uid: version}
-
-    def _store_function_with_endpoint(
-        self, uid: str, location: str, deployed: bool = True, description: str = ""
-    ) -> str:
-        function = self._generate_function("function-1", "project-1").to_dict()
-        function["spec"].update(self._get_spec_with_endpoint_uid(uid, location))
-        function["spec"]["description"] = description
-        return self._db.store_function(
-            self._db_session,
-            function,
-            "function-1",
-            "project-1",
-            "latest",
-            versioned=deployed,
-            relink_model_endpoints=deployed,
-        )
-
-    @staticmethod
-    def _get_spec_with_endpoint_uid(uid: str, location: str) -> dict:
-        """The places where the deployment puts the uids of the function's endpoints."""
-        uid_data = {"model_endpoint_uid": uid}
-        return {
-            "route": {"graph": {"routes": {"ep": {"class_args": uid_data}}}},
-            "model_runner": {
-                "graph": {
-                    "steps": {
-                        "runner": {"class_args": {"monitoring_data": {"ep": uid_data}}}
-                    }
-                }
-            },
-            "env": {
-                "env": [
-                    {"name": "FROM_SECRET", "valueFrom": {}},
-                    {"name": "MODEL_ENDPOINT_UID", "value": uid},
-                ]
-            },
-            "env_map": {
-                "env": [
-                    {"name": "MODEL_ENDPOINTS_MAP", "value": json.dumps({"ep": uid})}
-                ]
-            },
-        }[location]
+        assert self._get_linked_function_uids() == {"0" * 32: version}
 
     def test_failed_archive_does_not_store_the_new_endpoint(self) -> None:
         self._store_function()

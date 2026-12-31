@@ -19,6 +19,8 @@ function tag can only be verified against a real database server.
 """
 
 import concurrent.futures
+import contextlib
+import inspect
 import threading
 
 import pytest
@@ -29,7 +31,7 @@ import framework.db.session
 import framework.db.sqldb.db
 import framework.db.sqldb.models
 import framework.utils.singletons.db
-from framework.db.sqldb.models import Function, ModelEndpoint
+from framework.db.sqldb.models import ModelEndpoint
 
 PROJECT = "project-1"
 FUNCTION = "function-1"
@@ -54,102 +56,28 @@ def test_overlapping_stores_of_the_same_function_tag_keep_the_endpoint_linked(
     Before the tag holder is read, this requires reads that see what the other store committed (on MySQL, READ
     COMMITTED). After it was read, this requires the other store to wait for the paused one (the lock on the holder).
     """
-    session = framework.db.session.create_session()
-    try:
+    with _session() as session:
         _create_project(db, session)
-        db.store_function(
-            session, _function("initial"), FUNCTION, PROJECT, "latest", versioned=True
-        )
+        _store_function(db, session, "initial", versioned=True)
         _store_endpoint(db, session)
-    finally:
-        framework.db.session.close_session(session)
 
-    slow_store_paused = threading.Event()
-    fast_store_done = threading.Event()
-    # a store that waits for the paused one can't finish before it, so it is not waited for long
-    pause_timeout_seconds = (
-        OVERLAP_TIMEOUT_SECONDS if pause_point == "before_tag_holder_read" else 3
+    if pause_point == "before_tag_holder_read":
+        pause = {
+            "method": "_move_model_endpoints_with_function_tag",
+            "timeout_seconds": OVERLAP_TIMEOUT_SECONDS,
+        }
+    else:
+        # called right after the tag holder was read (and locked)
+        pause = {"method": "_get_mep_tag_obj_name_suffix"}
+    errors = _run_overlapping(
+        lambda session: _deploy(db, session, "slow"),
+        lambda session: _deploy(db, session, "fast"),
+        **pause,
     )
 
-    def pause_if_slow_store():
-        if threading.current_thread().name == "slow-store":
-            slow_store_paused.set()
-            fast_store_done.wait(pause_timeout_seconds)
-
-    sqldb_class = framework.db.sqldb.db.SQLDB
-    original_move = sqldb_class._move_model_endpoints_with_function_tag
-    original_suffix = sqldb_class._get_mep_tag_obj_name_suffix
-
-    def move(self, *args, **kwargs):
-        pause_if_slow_store()
-        return original_move(self, *args, **kwargs)
-
-    def suffix(function_name, function_tag):
-        # called right after the tag holder was read (and locked)
-        pause_if_slow_store()
-        return original_suffix(function_name=function_name, function_tag=function_tag)
-
-    def store(description: str):
-        session = framework.db.session.create_session()
-        try:
-            db.store_function(
-                session,
-                _function(description),
-                FUNCTION,
-                PROJECT,
-                "latest",
-                versioned=True,
-                relink_model_endpoints=True,
-            )
-        finally:
-            framework.db.session.close_session(session)
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        if pause_point == "before_tag_holder_read":
-            monkeypatch.setattr(
-                sqldb_class, "_move_model_endpoints_with_function_tag", move
-            )
-        else:
-            monkeypatch.setattr(
-                sqldb_class, "_get_mep_tag_obj_name_suffix", staticmethod(suffix)
-            )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            slow = executor.submit(_run_named, "slow-store", store, "slow")
-            assert slow_store_paused.wait(OVERLAP_TIMEOUT_SECONDS)
-            fast = executor.submit(_run_named, "fast-store", store, "fast")
-            try:
-                fast.result(timeout=pause_timeout_seconds)
-            except concurrent.futures.TimeoutError:
-                pass
-            finally:
-                fast_store_done.set()
-            slow.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
-            fast.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
-
-    session = framework.db.session.create_session()
-    try:
-        endpoint = db.get_model_endpoint(
-            session,
-            name="ep",
-            project=PROJECT,
-            function_name=FUNCTION,
-            function_tag="latest",
-        )
-        tag_holder = (
-            session.query(Function)
-            .join(Function.Tag, Function.Tag.obj_id == Function.id)
-            .filter(
-                Function.Tag.project == PROJECT,
-                Function.Tag.obj_name == FUNCTION,
-                Function.Tag.name == "latest",
-            )
-            .one()
-        )
-        assert endpoint.spec.function_uri.endswith(f"@{tag_holder.uid}"), (
-            "the endpoint must be linked to the function record that holds the tag"
-        )
-    finally:
-        framework.db.session.close_session(session)
+    assert errors == [None, None]
+    with _session() as session:
+        _assert_linked_to_function_tag_holder(session.query(ModelEndpoint).one())
 
 
 @pytest.mark.parametrize("overlapping", ["model_endpoint", "deployed_function"])
@@ -159,69 +87,29 @@ def test_overlapping_store_while_archiving_a_model_endpoint(db, overlapping):
     name is stored, or a deployment of the same function tag becomes ready. All endpoints must keep an endpoint tag,
     and the newest one must be linked to the function record that holds the function tag.
     """
-    session = framework.db.session.create_session()
-    try:
+    with _session() as session:
         _create_project(db, session)
-        db.store_function(session, _function("initial"), FUNCTION, PROJECT, "latest")
+        _store_function(db, session, "initial")
         _store_endpoint(db, session)
-    finally:
-        framework.db.session.close_session(session)
 
-    slow_store_paused = threading.Event()
-    fast_store_done = threading.Event()
-    sqldb_class = framework.db.sqldb.db.SQLDB
-    original_tag_objects = sqldb_class.tag_objects_v2
+    errors = _run_overlapping(
+        lambda session: _store_endpoint(db, session),
+        lambda session: (
+            _store_endpoint(db, session)
+            if overlapping == "model_endpoint"
+            else _deploy(db, session, "deployed")
+        ),
+        method="tag_objects_v2",
+    )
 
-    def tag_objects(self, *args, **kwargs):
-        if threading.current_thread().name == "slow-store":
-            slow_store_paused.set()
-            fast_store_done.wait(3)
-        return original_tag_objects(self, *args, **kwargs)
-
-    def store(kind: str):
-        session = framework.db.session.create_session()
-        try:
-            if kind == "model_endpoint":
-                _store_endpoint(db, session)
-            else:
-                db.store_function(
-                    session,
-                    _function("deployed"),
-                    FUNCTION,
-                    PROJECT,
-                    "latest",
-                    versioned=True,
-                    relink_model_endpoints=True,
-                )
-        finally:
-            framework.db.session.close_session(session)
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(sqldb_class, "tag_objects_v2", tag_objects)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            slow = executor.submit(_run_named, "slow-store", store, "model_endpoint")
-            assert slow_store_paused.wait(OVERLAP_TIMEOUT_SECONDS)
-            fast = executor.submit(_run_named, "fast-store", store, overlapping)
-            fast.add_done_callback(lambda _: fast_store_done.set())
-            errors = [
-                future.exception(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
-                for future in (slow, fast)
-            ]
-
-    session = framework.db.session.create_session()
-    try:
+    assert errors == [None, None]
+    with _session() as session:
         endpoints = session.query(ModelEndpoint).all()
-        assert errors == [None, None]
         assert len(endpoints) == (3 if overlapping == "model_endpoint" else 2)
         tag_names = [[tag.name for tag in endpoint.tags] for endpoint in endpoints]
         assert all(len(names) == 1 for names in tag_names), tag_names
-        newest = [
-            endpoint for endpoint in endpoints if endpoint.tags[0].name == "latest"
-        ]
-        assert len(newest) == 1
-        assert [tag.name for tag in newest[0].function.tags] == ["latest"]
-    finally:
-        framework.db.session.close_session(session)
+        assert tag_names.count(["latest"]) == 1
+        _assert_linked_to_function_tag_holder(endpoints[tag_names.index(["latest"])])
 
 
 def test_deployment_is_ready_while_linking_a_reused_model_endpoint(db):
@@ -229,71 +117,91 @@ def test_deployment_is_ready_while_linking_a_reused_model_endpoint(db):
     The link of a reused endpoint is paused after it read the function version that holds the function tag, while a
     deployment of the same function tag becomes ready. The endpoint must end up on the newly deployed version.
     """
-    session = framework.db.session.create_session()
-    try:
+    with _session() as session:
         _create_project(db, session)
-        db.store_function(
-            session, _function("initial"), FUNCTION, PROJECT, "latest", versioned=True
-        )
+        _store_function(db, session, "initial", versioned=True)
         _store_endpoint(db, session)
         uid = session.query(ModelEndpoint).one().uid
         # the function tag moves to a saved version, so there is a version to link the endpoint to
-        db.store_function(
-            session, _function("saved"), FUNCTION, PROJECT, "latest", versioned=True
-        )
-    finally:
-        framework.db.session.close_session(session)
+        _store_function(db, session, "saved", versioned=True)
 
-    link_paused = threading.Event()
-    deployed = threading.Event()
+    errors = _run_overlapping(
+        lambda session: db.link_model_endpoints_to_function_version(
+            session, PROJECT, [uid], FUNCTION, "latest"
+        ),
+        lambda session: _deploy(db, session, "deployed"),
+        method="_get_mep_function",
+        pause_after=True,
+    )
+
+    assert errors == [None, None]
+    with _session() as session:
+        endpoint = session.query(ModelEndpoint).one()
+        _assert_linked_to_function_tag_holder(endpoint)
+        assert endpoint.function.struct["spec"]["description"] == "deployed"
+
+
+def _run_overlapping(
+    slow, fast, method: str, pause_after: bool = False, timeout_seconds: int = 3
+) -> list[BaseException | None]:
+    """
+    Run "slow" and pause it before (or after) it calls the DB method, until "fast" is done. If "fast" waits for a lock
+    that "slow" holds, it can't finish before it, so the pause is limited by the timeout.
+
+    :return: The exceptions of "slow" and "fast".
+    """
+    slow_paused = threading.Event()
+    fast_done = threading.Event()
     sqldb_class = framework.db.sqldb.db.SQLDB
-    original_get_function = sqldb_class._get_mep_function
+    original = getattr(sqldb_class, method)
+    is_static = isinstance(inspect.getattr_static(sqldb_class, method), staticmethod)
 
-    def get_function(self, *args, **kwargs):
-        function = original_get_function(self, *args, **kwargs)
-        link_paused.set()
-        deployed.wait(3)
-        return function
+    def pause():
+        if threading.current_thread().name == "slow":
+            slow_paused.set()
+            fast_done.wait(timeout_seconds)
 
-    def link():
-        session = framework.db.session.create_session()
-        try:
-            db.link_model_endpoints_to_function_version(
-                session, PROJECT, [uid], FUNCTION, "latest"
-            )
-        finally:
-            framework.db.session.close_session(session)
+    def pausing_method(*args, **kwargs):
+        if not pause_after:
+            pause()
+        result = original(*args, **kwargs)
+        if pause_after:
+            pause()
+        return result
 
-    def deploy():
-        session = framework.db.session.create_session()
-        try:
-            db.store_function(
-                session,
-                _function("deployed"),
-                FUNCTION,
-                PROJECT,
-                "latest",
-                versioned=True,
-                relink_model_endpoints=True,
-            )
-        finally:
-            framework.db.session.close_session(session)
+    def run(thread_name: str, func):
+        threading.current_thread().name = thread_name
+        with _session() as session:
+            func(session)
 
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(sqldb_class, "_get_mep_function", get_function)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            link_future = executor.submit(link)
-            assert link_paused.wait(OVERLAP_TIMEOUT_SECONDS)
-            deploy_future = executor.submit(deploy)
-            deploy_future.add_done_callback(lambda _: deployed.set())
-            link_future.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
-            deploy_future.result(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+        concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        monkeypatch.setattr(
+            sqldb_class,
+            method,
+            staticmethod(pausing_method) if is_static else pausing_method,
+        )
+        slow_future = executor.submit(run, "slow", slow)
+        assert slow_paused.wait(OVERLAP_TIMEOUT_SECONDS)
+        fast_future = executor.submit(run, "fast", fast)
+        fast_future.add_done_callback(lambda _: fast_done.set())
+        return [
+            future.exception(timeout=OVERLAP_TIMEOUT_SECONDS * 2)
+            for future in (slow_future, fast_future)
+        ]
 
+
+def _assert_linked_to_function_tag_holder(endpoint: ModelEndpoint):
+    assert [tag.name for tag in endpoint.function.tags] == ["latest"]
+
+
+@contextlib.contextmanager
+def _session():
     session = framework.db.session.create_session()
     try:
-        function = session.query(ModelEndpoint).one().function
-        assert [tag.name for tag in function.tags] == ["latest"]
-        assert function.struct["spec"]["description"] == "deployed"
+        yield session
     finally:
         framework.db.session.close_session(session)
 
@@ -320,14 +228,16 @@ def _store_endpoint(db, session):
     )
 
 
-def _run_named(thread_name: str, func, *args):
-    threading.current_thread().name = thread_name
-    return func(*args)
+def _deploy(db, session, description: str):
+    _store_function(
+        db, session, description, versioned=True, relink_model_endpoints=True
+    )
 
 
-def _function(description: str) -> dict:
-    return {
+def _store_function(db, session, description: str, **kwargs):
+    function = {
         "kind": "job",
         "metadata": {"name": FUNCTION, "project": PROJECT, "tag": "latest"},
         "spec": {"description": description},
     }
+    db.store_function(session, function, FUNCTION, PROJECT, "latest", **kwargs)

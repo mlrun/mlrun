@@ -8888,9 +8888,11 @@ class SQLDB(DBInterface):
         self._verify_model_endpoints_do_not_exist(session, meps)
         self._flush(session, meps)
         self._tag_archived_model_endpoints(session, meps, project, obj_name_suffix)
+        # if several endpoints have the same name, the last one is the newest
+        newest_meps = {mep.name: mep for mep in meps}
         self.tag_objects_v2(
             session,
-            meps,
+            list(newest_meps.values()),
             project,
             mlrun.common.constants.RESERVED_TAG_NAME_LATEST,
             obj_name_attribute=["name"],
@@ -8938,6 +8940,7 @@ class SQLDB(DBInterface):
         New endpoints take the "latest" endpoint tag from the current endpoints with the same name, which archives them.
         Give the archived endpoints an endpoint tag of their own with the same obj_name, so the function tag they were
         created under is still known. It is committed together with the move of the "latest" endpoint tag.
+        If several new endpoints have the same name, all but the last one are archived as well.
         """
         if not obj_name_suffix:
             # stored before the function exists, so there is no function tag to keep
@@ -8955,15 +8958,25 @@ class SQLDB(DBInterface):
             )
             .all()
         )
+        archived_endpoints = [
+            (uid, tag.obj_name, tag.obj_id)
+            for tag, uid in current_tags
+            if tag.obj_id not in new_endpoint_ids
+        ]
+        newest_ids = {endpoint.name: endpoint.id for endpoint in new_endpoints}
+        archived_endpoints.extend(
+            (endpoint.uid, endpoint.name + obj_name_suffix, endpoint.id)
+            for endpoint in new_endpoints
+            if endpoint.id != newest_ids[endpoint.name]
+        )
         session.add_all(
             ModelEndpoint.Tag(
                 project=project,
                 name=f"{archived_model_endpoint_tag_prefix}{uid}",
-                obj_name=tag.obj_name,
-                obj_id=tag.obj_id,
+                obj_name=obj_name,
+                obj_id=endpoint_id,
             )
-            for tag, uid in current_tags
-            if tag.obj_id not in new_endpoint_ids
+            for uid, obj_name, endpoint_id in archived_endpoints
         )
 
     @retry_on_conflict

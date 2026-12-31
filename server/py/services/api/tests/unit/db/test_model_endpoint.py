@@ -496,6 +496,38 @@ class TestModelEndpoint(TestDatabaseBase):
         endpoint = self._db_session.query(ModelEndpoint).one()
         assert [tag.name for tag in endpoint.tags] == ["latest"]
 
+    @pytest.mark.parametrize("has_previous_endpoint", [True, False])
+    def test_batch_with_same_endpoint_name(self, has_previous_endpoint: bool) -> None:
+        self._store_function()
+        uids = [uuid.uuid4().hex for _ in range(3)]
+        if has_previous_endpoint:
+            self._create_endpoint(uids[0], "archive")
+        else:
+            uids.pop(0)
+        self._db.store_model_endpoints(
+            self._db_session,
+            [
+                mlrun.common.schemas.ModelEndpoint(
+                    metadata={"name": "ep", "project": "project-1", "uid": uid},
+                    spec={"function_name": "function-1", "function_tag": "latest"},
+                    status={"monitoring_mode": "disabled"},
+                )
+                for uid in uids[-2:]
+            ],
+            function_name="function-1",
+            function_tag="latest",
+            project="project-1",
+        )
+        self._store_versioned_function("latest")
+
+        filters = {"function_name": "function-1", "function_tag": "latest"}
+        assert self._list_endpoint_uids(**filters) == set(uids)
+        assert self._list_endpoint_uids(**filters, latest_only=True) == {uids[-1]}
+        assert {
+            endpoint.uid: [tag.name for tag in endpoint.tags]
+            for endpoint in self._db_session.query(ModelEndpoint)
+        } == {uid: [f"archived-{uid}"] for uid in uids[:-1]} | {uids[-1]: ["latest"]}
+
     def test_failed_archive_does_not_store_the_new_endpoint(self) -> None:
         self._store_function()
         uid = uuid.uuid4().hex

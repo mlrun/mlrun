@@ -44,6 +44,7 @@ class Functions(
         tag: str = "",
         versioned: bool = False,
         auth_info: mlrun.common.schemas.AuthInfo = None,
+        relink_model_endpoints: bool = False,
     ) -> str:
         get_existing_function = functools.partial(
             self.get_function,
@@ -83,6 +84,7 @@ class Functions(
             project=project,
             tag=tag,
             versioned=versioned,
+            relink_model_endpoints=relink_model_endpoints,
         )
 
     def get_function(

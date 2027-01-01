@@ -513,6 +513,10 @@ def _deploy_function(
                     reason=str(exc),
                 )
 
+        # a redeployed function carries the status of its previous deployment. Reset the state, otherwise a deployment
+        # that is ready at the first status poll looks unchanged, and its version is not stored
+        fn.status.state = mlrun.common.schemas.FunctionState.deploying
+
         # save the function to DB
         fn.save(versioned=False)
 
@@ -751,13 +755,18 @@ def _handle_nuclio_deploy_status(
 
     # we don't want to store the function on all requests to get the deploy status, therefore we verify
     # that changes were actually made and if that's the case then we store the function.
-    # A missing or stale command counts as a change, e.g. on a redeploy whose status is otherwise unchanged
-    if _is_nuclio_deploy_status_changed(
-        previous_status=fn.get("status", {}),
-        new_status=status,
-        new_state=state,
-        new_nuclio_name=nuclio_name,
-    ) or (command and fn.get("spec", {}).get("command") != command):
+    # A missing or stale command counts as a change, e.g. on a redeploy whose status is otherwise unchanged.
+    # A function without a state was saved and not deployed, so the status is of the version that was deployed before it
+    is_deployed = bool(mlrun.utils.get_in(fn, "status.state"))
+    if is_deployed and (
+        _is_nuclio_deploy_status_changed(
+            previous_status=fn.get("status", {}),
+            new_status=status,
+            new_state=state,
+            new_nuclio_name=nuclio_name,
+        )
+        or (command and fn.get("spec", {}).get("command") != command)
+    ):
         if command:
             mlrun.utils.update_in(fn, "spec.command", command)
         mlrun.utils.update_in(fn, "status.nuclio_name", nuclio_name)
@@ -783,6 +792,8 @@ def _handle_nuclio_deploy_status(
             project,
             tag,
             versioned=versioned,
+            # the function was deployed, so its model endpoints now belong to this version
+            relink_model_endpoints=versioned,
         )
         logger.info("Updating function status", function=fn)
 

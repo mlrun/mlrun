@@ -346,6 +346,7 @@ class DBInterface(ABC):
         project,
         tag="",
         versioned=False,
+        relink_model_endpoints: bool = False,
     ) -> str:
         pass
 
@@ -1372,6 +1373,16 @@ class DBInterface(ABC):
                                 endpoint uid.
         :return:                A list of model endpoints.
         """
+        pass
+
+    def link_model_endpoints_to_function_version(
+        self,
+        session,
+        project: str,
+        uids: list[str],
+        function_name: str,
+        function_tag: str,
+    ) -> None:
         pass
 
     def delete_model_endpoint(

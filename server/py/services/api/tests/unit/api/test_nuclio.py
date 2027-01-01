@@ -493,10 +493,11 @@ def test_nuclio_app_track_models_calls_credential_check(kind):
     mock_check.assert_called_once()
 
 
-def _store_nuclio_function(db, kind, status=None, command=""):
+def _store_nuclio_function(db, kind, status=None, command="", description=""):
     func_name = f"test-{kind}"
     fn = mlrun.new_function(name=func_name, kind=kind, project=PROJECT)
     fn.spec.command = command
+    fn.spec.description = description
     fn.status = status or {"state": mlrun.common.schemas.FunctionState.deploying}
     services.api.crud.Functions().store_function(
         db, fn.to_dict(), func_name, PROJECT, tag="latest", versioned=False
@@ -504,12 +505,18 @@ def _store_nuclio_function(db, kind, status=None, command=""):
     return func_name
 
 
-def _get_nuclio_deploy_status(client, func_name, nuclio_status, api_gateway_urls=None):
+def _get_nuclio_deploy_status(
+    client,
+    func_name,
+    nuclio_status,
+    api_gateway_urls=None,
+    state=mlrun.common.schemas.FunctionState.ready,
+):
     with (
         patch(
             "services.api.crud.runtimes.nuclio.function.get_nuclio_deploy_status",
             return_value=(
-                mlrun.common.schemas.FunctionState.ready,
+                state,
                 None,
                 f"nuclio-{func_name}",
                 1,
@@ -674,14 +681,104 @@ def test_deploy_status_keeps_application_entrypoint_command(
     assert latest["spec"]["command"] == "app.py"
 
 
-def test_deploy_status_ready_keeps_model_endpoint_latest_link(
+def test_deploy_status_ready_links_model_endpoint_to_the_new_version(
     db: sqlalchemy.orm.Session,
     client: fastapi.testclient.TestClient,
 ):
-    """An endpoint created while the function is deploying stays reachable by the function's
-    "latest" tag after the deployment becomes ready and the versioned function takes the tag."""
+    """An endpoint stays reachable by the function's "latest" tag during a deployment, and is linked to the new
+    function version only when the deployment becomes ready."""
     services.api.tests.unit.api.utils.create_project(client, PROJECT)
     func_name = _store_nuclio_function(db, "serving")
+    _store_model_endpoint(db, func_name)
+    nuclio_status = {"internalInvocationUrls": ["int.svc:8080"]}
+
+    response = _get_nuclio_deploy_status(client, func_name, nuclio_status)
+    assert response.status_code == HTTPStatus.OK.value
+    first_version = _get_latest_function(db, func_name)["metadata"]["hash"]
+    assert _get_linked_function_version(db, func_name) == first_version
+
+    # redeploy with a different spec
+    _store_nuclio_function(db, "serving", description="changed")
+    for state in ("building", "error", "unhealthy"):
+        _get_nuclio_deploy_status(client, func_name, nuclio_status, state=state)
+        assert _get_linked_function_version(db, func_name) == first_version
+
+    _get_nuclio_deploy_status(client, func_name, nuclio_status)
+    second_version = _get_latest_function(db, func_name)["metadata"]["hash"]
+    assert second_version != first_version
+    assert _get_linked_function_version(db, func_name) == second_version
+
+
+def test_redeploy_that_is_ready_at_the_first_poll_stores_a_version(
+    db: sqlalchemy.orm.Session,
+    client: fastapi.testclient.TestClient,
+):
+    """The redeployed function has the status of the previous deployment, which is the same as the new one."""
+    services.api.tests.unit.api.utils.create_project(client, PROJECT)
+    func_name = _store_nuclio_function(db, "serving")
+    _store_model_endpoint(db, func_name)
+    nuclio_status = {"internalInvocationUrls": ["int.svc:8080"]}
+    _get_nuclio_deploy_status(client, func_name, nuclio_status)
+
+    function = _get_latest_function(db, func_name)
+    first_version = function["metadata"]["hash"]
+    function["metadata"]["tag"] = "latest"
+    function["spec"]["description"] = "changed"
+    with (
+        patch(
+            "services.api.api.endpoints.nuclio._deploy_nuclio_runtime",
+            side_effect=lambda *args: args[-1],
+        ),
+        patch("framework.api.utils.apply_enrichment_and_validation_on_function"),
+        patch("services.api.launcher.ServerSideLauncher"),
+    ):
+        services.api.api.endpoints.nuclio._deploy_function(
+            db,
+            mlrun.common.schemas.AuthInfo(),
+            PROJECT,
+            func_name,
+            function,
+            {},
+            "",
+            "",
+        )
+    assert _get_latest_function(db, func_name)["status"]["state"] == "deploying"
+
+    _get_nuclio_deploy_status(client, func_name, nuclio_status)
+    second_version = _get_latest_function(db, func_name)["metadata"]["hash"]
+    assert second_version != first_version
+    assert _get_linked_function_version(db, func_name) == second_version
+
+
+@pytest.mark.parametrize("state", ["ready", "unhealthy"])
+def test_deploy_status_of_a_saved_function_is_not_stored(
+    db: sqlalchemy.orm.Session,
+    client: fastapi.testclient.TestClient,
+    state: str,
+):
+    """A function was saved and not deployed, so the status is of the version that was deployed before it."""
+    services.api.tests.unit.api.utils.create_project(client, PROJECT)
+    func_name = _store_nuclio_function(db, "serving")
+    _store_model_endpoint(db, func_name)
+    nuclio_status = {"internalInvocationUrls": ["int.svc:8080"]}
+    _get_nuclio_deploy_status(client, func_name, nuclio_status)
+    deployed_version = _get_latest_function(db, func_name)["metadata"]["hash"]
+
+    function = mlrun.new_function(name=func_name, kind="serving", project=PROJECT)
+    function.spec.description = "saved"
+    saved_version = services.api.crud.Functions().store_function(
+        db, function.to_dict(), func_name, PROJECT, tag="latest", versioned=True
+    )
+    response = _get_nuclio_deploy_status(client, func_name, nuclio_status, state=state)
+
+    assert response.headers["x-mlrun-function-status"] == state
+    latest = _get_latest_function(db, func_name)
+    assert latest["metadata"]["hash"] == saved_version
+    assert not latest["status"].get("state")
+    assert _get_linked_function_version(db, func_name) == deployed_version
+
+
+def _store_model_endpoint(db: sqlalchemy.orm.Session, func_name: str) -> None:
     framework.utils.singletons.db.get_db().store_model_endpoint(
         db,
         mlrun.common.schemas.ModelEndpoint(
@@ -691,11 +788,14 @@ def test_deploy_status_ready_keeps_model_endpoint_latest_link(
         ),
     )
 
-    response = _get_nuclio_deploy_status(
-        client, func_name, nuclio_status={"internalInvocationUrls": ["int.svc:8080"]}
-    )
-    assert response.status_code == HTTPStatus.OK.value
 
+def _get_latest_function(db: sqlalchemy.orm.Session, func_name: str) -> dict:
+    return services.api.crud.Functions().get_function(
+        db, func_name, PROJECT, tag="latest"
+    )
+
+
+def _get_linked_function_version(db: sqlalchemy.orm.Session, func_name: str) -> str:
     endpoint = framework.utils.singletons.db.get_db().get_model_endpoint(
         db,
         project=PROJECT,
@@ -703,4 +803,4 @@ def test_deploy_status_ready_keeps_model_endpoint_latest_link(
         function_name=func_name,
         function_tag="latest",
     )
-    assert endpoint.spec.function_tag == "latest"
+    return endpoint.spec.function_uri.split("@")[1]
